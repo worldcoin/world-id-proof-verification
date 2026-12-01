@@ -1,0 +1,107 @@
+# Pin the first web-capable image before enabling the Argo CD application.
+image: null
+
+replicaCount: 2
+strategy:
+  force: true
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+disruption:
+  maxUnavailable: 1
+
+environment: stage
+loadSecrets: false
+env:
+  HTTP_ADDR: "0.0.0.0:8000"
+  SRV_ENV: "stage"
+  SRV_NAME: "world-id-proof-verification-web"
+  GATEWAY_URL: "https://gateway.id-infra.worldcoin.dev"
+  GATEWAY_TIMEOUT: "2s"
+  VERIFICATION_CONCURRENCY: "2"
+  REDIS_URL:
+    valueFrom:
+      secretKeyRef:
+        key: REDIS_URL
+        name: application
+  JWT_TRUSTED_KEYS:
+    valueFrom:
+      configMapKeyRef:
+        key: JWT_TRUSTED_KEYS
+        name: application-config
+  WEB_CHALLENGE_SIGNING_KEY_ID:
+    valueFrom:
+      configMapKeyRef:
+        key: WEB_CHALLENGE_SIGNING_KEY_ID
+        name: application-config
+  WEB_CHALLENGE_SIGNING_KEY_PUBLIC_KEY:
+    valueFrom:
+      configMapKeyRef:
+        key: WEB_CHALLENGE_SIGNING_KEY_PUBLIC_KEY
+        name: application-config
+
+imagePullSecrets:
+  enabled: true
+  secretName: dockerconfigjson
+datadog:
+  enabled: true
+serviceAccount:
+  create: true
+resources:
+  limits:
+    cpu: 3
+    memory: 512Mi
+  requests:
+    cpu: 3
+    memory: 512Mi
+
+ports:
+  - name: http
+    containerPort: 8000
+    protocol: TCP
+service:
+  port: 80
+targetGroupConfigurations:
+  - defaultConfiguration:
+      targetType: ip
+      healthCheckConfig:
+        healthCheckPath: /ready
+        healthCheckPort: "traffic-port"
+        healthCheckProtocol: HTTP
+
+terminationGracePeriodSeconds: 120
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  timeoutSeconds: 3
+livenessProbe:
+  httpGet:
+    path: /health
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# Enable after validating the private web deployment and configuring abuse limits.
+httpRoute:
+  enabled: false
+  gatewayRef:
+    name: gw-ext-alb
+    namespace: kube-system
+    sectionName: https
+  hostnames:
+    - world-id-proof-verification-web.stage.orb.worldcoin.org
+  rules:
+    - matches:
+        - method: POST
+          path:
+            type: PathPrefix
+            value: /api/v4/zkp/challenge
+        - method: OPTIONS
+          path:
+            type: PathPrefix
+            value: /api/v4/zkp/challenge
