@@ -224,6 +224,7 @@ pub fn deps_with(nonce_store: DynNonceStore, root: RootVerdict, accept_proof: bo
         ownership_verifier,
         jwt_keys: test_jwt_keys(),
         web_challenge_issuer: None,
+        web_verification: None,
     }
 }
 
@@ -241,6 +242,7 @@ pub fn deps_with_verifier(
         ownership_verifier,
         jwt_keys: test_jwt_keys(),
         web_challenge_issuer: None,
+        web_verification: None,
     }
 }
 
@@ -258,6 +260,7 @@ pub fn deps_with_v1_verifier(
         ownership_verifier: Arc::new(MockOwnershipVerifier::new(true)),
         jwt_keys: test_jwt_keys(),
         web_challenge_issuer: None,
+        web_verification: None,
     }
 }
 
@@ -278,6 +281,9 @@ pub fn test_config() -> Config {
         deployment_type: Default::default(),
         web_challenge_issuer: None,
         web_challenge_signing_key_id: None,
+        web_challenge_signing_key_public_key: None,
+        web_challenge_signing_key_rotation_id: None,
+        web_challenge_signing_key_rotation_public_key: None,
         dd_agent_host: "127.0.0.1".to_string(),
         dd_agent_port: "8126".to_string(),
         dd_statsd_port: "8125".to_string(),

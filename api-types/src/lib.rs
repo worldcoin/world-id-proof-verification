@@ -63,6 +63,14 @@ pub struct VerificationRequest {
     pub proof: String,
 }
 
+/// Body of `POST /api/v4/web/verify`. Forward the compact token unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebVerificationRequest {
+    pub challenge_token: String,
+    pub credential_sub: String,
+    pub proof: String,
+}
+
 /// `msg` on a verify response, including the auth extractor's rejection.
 ///
 /// The verify handler returns `proof_accepted` or `proof_rejected`. A rejected
@@ -81,6 +89,13 @@ pub enum VerificationMsg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationResult {
     pub msg: VerificationMsg,
+}
+
+/// Successful web ownership verification and challenge redemption.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebVerificationResult {
+    pub msg: VerificationMsg,
+    pub credential_sub: String,
 }
 
 impl IntoResponse for crate::VerificationResult {

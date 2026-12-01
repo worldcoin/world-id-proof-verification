@@ -2,17 +2,22 @@ use crate::api::bounded_json::BoundedJson;
 use crate::cfg::config::Config;
 use crate::models::challenge_model::ChallengeType;
 use crate::models::ownership_model::{
-    decode_proof, OwnershipVerificationMsg, OwnershipVerificationRequest,
+    decode_proof, OwnershipProof, OwnershipVerificationMsg, OwnershipVerificationRequest,
     OwnershipVerificationResult, ProofDecodeError,
 };
 use crate::observability::RequestLogSpan;
 use crate::services::gateway_service::GatewayService;
 use crate::services::jwt_auth::AuthenticatedService;
-use crate::services::nonce_store::DynNonceStore;
+use crate::services::nonce_store::{DynNonceStore, DynWebChallengeReplayStore, WebChallengeClaim};
 use crate::services::ownership_proof_verifier::DynOwnershipProofVerifier;
+use crate::services::web_challenge_verifier::{
+    WebChallengeVerificationError, WebChallengeVerifier,
+};
+use api_types::{VerificationMsg, WebVerificationRequest, WebVerificationResult};
 use axum::{
     extract::State, http::StatusCode, response::IntoResponse, response::Response, Extension, Json,
 };
+use chrono::Utc;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::{Semaphore, TryAcquireError};
@@ -28,10 +33,15 @@ const MAX_PROOF_COMPONENT_BYTES: usize = 640 * 1024;
 #[derive(Clone)]
 pub struct OwnershipVerificationState {
     pub(crate) cfg: Config,
-    pub(crate) nonce_store: DynNonceStore,
     pub(crate) gateway: Arc<GatewayService>,
     pub(crate) verifier: DynOwnershipProofVerifier,
     pub(crate) verification_slots: Arc<Semaphore>,
+}
+
+#[derive(Clone)]
+pub struct WebVerificationDeps {
+    pub challenge_verifier: Arc<WebChallengeVerifier>,
+    pub replay_store: DynWebChallengeReplayStore,
 }
 
 fn verdict(status: StatusCode, msg: OwnershipVerificationMsg) -> Response {
@@ -90,7 +100,7 @@ fn too_large(reason: &'static str) -> Response {
         .into_response()
 }
 
-fn verification_unavailable() -> Response {
+fn verification_unavailable() -> OwnershipProofFailure {
     error!(
         stage = "verification_queue",
         error_kind = "verification_pool_closed",
@@ -98,18 +108,32 @@ fn verification_unavailable() -> Response {
     );
     metrics::counter!("ownership_proof.failure", "error" => "verification_pool_closed")
         .increment(1);
-    StatusCode::SERVICE_UNAVAILABLE.into_response()
+    OwnershipProofFailure::Unavailable
+}
+
+enum OwnershipProofFailure {
+    Decode(ProofDecodeError),
+    Oversized(&'static str),
+    Rejected,
+    Unavailable,
+}
+
+impl IntoResponse for OwnershipProofFailure {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Decode(ProofDecodeError::Base64) => malformed_proof("base64"),
+            Self::Decode(ProofDecodeError::Cbor) => malformed_proof("cbor"),
+            Self::Oversized(component) => too_large(component),
+            Self::Rejected => rejected(),
+            Self::Unavailable => dependency_unavailable(),
+        }
+    }
 }
 
 #[instrument(skip_all, fields(challenge_id = %req.challenge_id))]
 pub async fn verify_ownership(
-    State(OwnershipVerificationState {
-        cfg,
-        nonce_store,
-        gateway,
-        verifier,
-        verification_slots,
-    }): State<OwnershipVerificationState>,
+    State(verification): State<OwnershipVerificationState>,
+    State(nonce_store): State<DynNonceStore>,
     Extension(request_log): Extension<RequestLogSpan>,
     // Gates the route: rejects before the body or any dependency is touched.
     _auth: AuthenticatedService,
@@ -125,30 +149,13 @@ pub async fn verify_ownership(
 
     let credential_sub = match FieldElement::from_str(&credential_sub) {
         Ok(value) => value,
-        Err(_) => {
-            warn!(
-                stage = "request_decode",
-                error_kind = "malformed_credential_sub",
-                "credential_sub is not a canonical field element"
-            );
-            metrics::counter!("ownership_proof.rejected", "error" => "malformed_credential_sub")
-                .increment(1);
-            return malformed_request();
-        }
+        Err(_) => return malformed_subject(),
     };
 
-    let proof = match decode_proof(proof) {
+    let proof = match decode_bounded_proof(proof) {
         Ok(proof) => proof,
-        Err(ProofDecodeError::Base64) => return malformed_proof("base64"),
-        Err(ProofDecodeError::Cbor) => return malformed_proof("cbor"),
+        Err(error) => return error.into_response(),
     };
-
-    if proof.proof.narg_string.len() > MAX_PROOF_COMPONENT_BYTES {
-        return too_large("narg_string");
-    }
-    if proof.proof.hints.len() > MAX_PROOF_COMPONENT_BYTES {
-        return too_large("hints");
-    }
 
     let nonce_object = match nonce_store.peek(&challenge_id).await {
         Ok(Some(obj)) => obj,
@@ -186,107 +193,12 @@ pub async fn verify_ownership(
         return rejected();
     }
 
-    match gateway.is_valid_root(proof.merkle_root).await {
-        Ok(true) => {}
-        Ok(false) => {
-            warn!(
-                stage = "gateway_root_check",
-                error_kind = "merkle_root_not_accepted",
-                "merkle root not accepted"
-            );
-            metrics::counter!("ownership_proof.rejected", "error" => "merkle_root_not_accepted")
-                .increment(1);
-            return rejected();
-        }
-        Err(e) => {
-            error!(stage = "gateway_root_check", error_kind = "merkle_root_check_failed", error = %e, "root-validity check failed");
-            metrics::counter!("ownership_proof.failure", "error" => "merkle_root_check_failed")
-                .increment(1);
-            return dependency_unavailable();
-        }
-    }
-
     let nonce = nonce_object.nonce;
     let context =
         FieldElement::from_arbitrary_raw_bytes(nonce_object.challenge_type.as_str().as_bytes());
 
-    let queue_wait_start = std::time::Instant::now();
-    let permit = match Arc::clone(&verification_slots).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(TryAcquireError::NoPermits) => {
-            metrics::counter!("ownership_proof.verification_saturated").increment(1);
-
-            let Ok(acquired) = tokio::time::timeout(
-                cfg.verify_timeout,
-                Arc::clone(&verification_slots).acquire_owned(),
-            )
-            .await
-            else {
-                error!(
-                    stage = "verification_queue", error_kind = "queue_wait_timeout",
-                    timeout = ?cfg.verify_timeout,
-                    "ownership verification queue wait timed out"
-                );
-                metrics::counter!("ownership_proof.failure", "error" => "queue_wait_timeout")
-                    .increment(1);
-                return dependency_unavailable();
-            };
-
-            match acquired {
-                Ok(permit) => permit,
-                Err(error) => {
-                    error!(stage = "verification_queue", error_kind = "verification_pool_closed", %error, "ownership verification pool closed while waiting");
-                    metrics::counter!("ownership_proof.failure", "error" => "verification_pool_closed")
-                        .increment(1);
-                    return dependency_unavailable();
-                }
-            }
-        }
-        Err(TryAcquireError::Closed) => return verification_unavailable(),
-    };
-    metrics::histogram!(
-        "ownership_proof.queue_wait_seconds",
-        "histogram" => "distribution"
-    )
-    .record(queue_wait_start.elapsed().as_secs_f64());
-
-    // `spawn_blocking` can't be cancelled: a timeout below only stops this
-    // caller from waiting, the OS thread still runs to completion and drops
-    // `_permit` on its own schedule, so the slot is never leaked.
-    let span = tracing::info_span!("proof_verification", stage = "proof_verification");
-    let join_handle = tokio::task::spawn_blocking(move || {
-        let _entered = span.enter();
-        let _permit = permit;
-
-        verifier.verify(&proof, nonce, credential_sub, context, &EmbeddedZkArtifacts)
-    });
-
-    let Ok(outcome) = tokio::time::timeout(cfg.verify_timeout, join_handle).await else {
-        error!(stage = "proof_verification", error_kind = "verification_timeout", timeout = ?cfg.verify_timeout, "ownership verification timed out");
-        metrics::counter!("ownership_proof.failure", "error" => "verification_timeout")
-            .increment(1);
-        return dependency_unavailable();
-    };
-
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(ProofError::Verification(reason))) => {
-            warn!(stage = "proof_verification", error_kind = "invalid_proof", reason = %reason, "ownership proof rejected");
-            metrics::counter!("ownership_proof.rejected", "error" => "invalid_proof").increment(1);
-            return rejected();
-        }
-        Ok(Err(err)) => {
-            error!(stage = "proof_verification", error_kind = "verifier_infra_error", error = %err, "ownership verification infrastructure failure");
-            metrics::counter!("ownership_proof.failure", "error" => "verifier_infra_error")
-                .increment(1);
-            return dependency_unavailable();
-        }
-        Err(e) => {
-            error!(stage = "proof_verification", error_kind = "verification_error", error = %e, "ownership verification task failed");
-            metrics::counter!("ownership_proof.failure", "error" => "verification_error")
-                .increment(1);
-            return dependency_unavailable();
-        }
+    if let Err(error) = verify_proof(verification, proof, nonce, credential_sub, context).await {
+        return error.into_response();
     }
 
     // Consume nonce only after a successful verification
@@ -312,6 +224,228 @@ pub async fn verify_ownership(
             dependency_unavailable()
         }
     }
+}
+
+#[instrument(skip_all)]
+pub async fn verify_web_ownership(
+    State(verification): State<OwnershipVerificationState>,
+    Extension(web): Extension<WebVerificationDeps>,
+    Extension(request_log): Extension<RequestLogSpan>,
+    _auth: AuthenticatedService,
+    body: Result<BoundedJson<WebVerificationRequest>, Response>,
+) -> Response {
+    let WebVerificationRequest {
+        challenge_token,
+        credential_sub,
+        proof,
+    } = match body {
+        Ok(BoundedJson(request)) => request,
+        Err(response) if response.status() == StatusCode::PAYLOAD_TOO_LARGE => return response,
+        Err(_) => return malformed_request(),
+    };
+
+    let subject = match FieldElement::from_str(&credential_sub) {
+        Ok(subject) if subject.to_string() == credential_sub => subject,
+        _ => return malformed_subject(),
+    };
+    let challenge = match web
+        .challenge_verifier
+        .verify(&challenge_token, Utc::now().timestamp())
+    {
+        Ok(challenge) => challenge,
+        Err(error @ WebChallengeVerificationError::SignatureVerification(_)) => {
+            error!(stage = "web_challenge_validation", error_kind = error.kind(), %error, "web challenge signature verification failed");
+            metrics::counter!("web_challenge.verification_failure").increment(1);
+            return dependency_unavailable();
+        }
+        Err(error) => return web_challenge_rejected("web_challenge_validation", error.kind()),
+    };
+    request_log.record_challenge_type(ChallengeType::Enrollment);
+    match web.replay_store.is_claimed(challenge.nonce).await {
+        Ok(false) => {}
+        Ok(true) => return web_challenge_rejected("web_challenge_replay_check", "already_claimed"),
+        Err(error) => {
+            error!(stage = "web_challenge_replay_check", error_kind = "replay_store_unavailable", %error, "web challenge replay check failed");
+            metrics::counter!("web_challenge.replay_check_failure").increment(1);
+            return dependency_unavailable();
+        }
+    }
+
+    let proof = match decode_bounded_proof(proof) {
+        Ok(proof) => proof,
+        Err(error) => return error.into_response(),
+    };
+    let context = FieldElement::from_arbitrary_raw_bytes(b"web|enrollment");
+    if let Err(error) = verify_proof(verification, proof, challenge.nonce, subject, context).await {
+        return error.into_response();
+    }
+
+    if Utc::now().timestamp() >= challenge.exp {
+        return web_challenge_rejected("web_challenge_redemption", "expired");
+    }
+    match web.replay_store.claim(challenge.nonce, challenge.exp).await {
+        Ok(WebChallengeClaim::Claimed) => {
+            metrics::counter!("web_challenge.redeemed").increment(1);
+            Json(WebVerificationResult {
+                msg: VerificationMsg::ProofAccepted,
+                credential_sub,
+            })
+            .into_response()
+        }
+        Ok(WebChallengeClaim::AlreadyClaimed) => {
+            web_challenge_rejected("web_challenge_redemption", "already_claimed")
+        }
+        Ok(WebChallengeClaim::Expired) => {
+            web_challenge_rejected("web_challenge_redemption", "expired")
+        }
+        Err(error) => {
+            error!(stage = "web_challenge_redemption", error_kind = "replay_store_unavailable", %error, "web challenge claim failed");
+            metrics::counter!("web_challenge.redemption_failure").increment(1);
+            dependency_unavailable()
+        }
+    }
+}
+
+fn web_challenge_rejected(stage: &'static str, error_kind: &'static str) -> Response {
+    warn!(stage, error_kind, "web challenge rejected");
+    metrics::counter!("web_challenge.rejected", "error" => error_kind).increment(1);
+    rejected()
+}
+
+fn malformed_subject() -> Response {
+    warn!(
+        stage = "request_decode",
+        error_kind = "malformed_credential_sub",
+        "credential_sub is not a canonical field element"
+    );
+    metrics::counter!("ownership_proof.rejected", "error" => "malformed_credential_sub")
+        .increment(1);
+    malformed_request()
+}
+
+fn decode_bounded_proof(encoded: String) -> Result<OwnershipProof, OwnershipProofFailure> {
+    let proof = decode_proof(encoded).map_err(OwnershipProofFailure::Decode)?;
+    if proof.proof.narg_string.len() > MAX_PROOF_COMPONENT_BYTES {
+        return Err(OwnershipProofFailure::Oversized("narg_string"));
+    }
+    if proof.proof.hints.len() > MAX_PROOF_COMPONENT_BYTES {
+        return Err(OwnershipProofFailure::Oversized("hints"));
+    }
+    Ok(proof)
+}
+
+async fn verify_proof(
+    OwnershipVerificationState {
+        cfg,
+        gateway,
+        verifier,
+        verification_slots,
+    }: OwnershipVerificationState,
+    proof: OwnershipProof,
+    nonce: FieldElement,
+    credential_sub: FieldElement,
+    context: FieldElement,
+) -> Result<(), OwnershipProofFailure> {
+    match gateway.is_valid_root(proof.merkle_root).await {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(
+                stage = "gateway_root_check",
+                error_kind = "merkle_root_not_accepted",
+                "merkle root not accepted"
+            );
+            metrics::counter!("ownership_proof.rejected", "error" => "merkle_root_not_accepted")
+                .increment(1);
+            return Err(OwnershipProofFailure::Rejected);
+        }
+        Err(e) => {
+            error!(stage = "gateway_root_check", error_kind = "merkle_root_check_failed", error = %e, "root-validity check failed");
+            metrics::counter!("ownership_proof.failure", "error" => "merkle_root_check_failed")
+                .increment(1);
+            return Err(OwnershipProofFailure::Unavailable);
+        }
+    }
+
+    let queue_wait_start = std::time::Instant::now();
+    let permit = match Arc::clone(&verification_slots).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(TryAcquireError::NoPermits) => {
+            metrics::counter!("ownership_proof.verification_saturated").increment(1);
+
+            let Ok(acquired) = tokio::time::timeout(
+                cfg.verify_timeout,
+                Arc::clone(&verification_slots).acquire_owned(),
+            )
+            .await
+            else {
+                error!(
+                    stage = "verification_queue", error_kind = "queue_wait_timeout",
+                    timeout = ?cfg.verify_timeout,
+                    "ownership verification queue wait timed out"
+                );
+                metrics::counter!("ownership_proof.failure", "error" => "queue_wait_timeout")
+                    .increment(1);
+                return Err(OwnershipProofFailure::Unavailable);
+            };
+
+            match acquired {
+                Ok(permit) => permit,
+                Err(error) => {
+                    error!(stage = "verification_queue", error_kind = "verification_pool_closed", %error, "ownership verification pool closed while waiting");
+                    metrics::counter!("ownership_proof.failure", "error" => "verification_pool_closed")
+                        .increment(1);
+                    return Err(OwnershipProofFailure::Unavailable);
+                }
+            }
+        }
+        Err(TryAcquireError::Closed) => return Err(verification_unavailable()),
+    };
+    metrics::histogram!(
+        "ownership_proof.queue_wait_seconds",
+        "histogram" => "distribution"
+    )
+    .record(queue_wait_start.elapsed().as_secs_f64());
+
+    // `spawn_blocking` can't be cancelled: a timeout below only stops this
+    // caller from waiting, the OS thread still runs to completion and drops
+    // `_permit` on its own schedule, so the slot is never leaked.
+    let span = tracing::info_span!("proof_verification", stage = "proof_verification");
+    let join_handle = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let _permit = permit;
+
+        verifier.verify(&proof, nonce, credential_sub, context, &EmbeddedZkArtifacts)
+    });
+
+    let Ok(outcome) = tokio::time::timeout(cfg.verify_timeout, join_handle).await else {
+        error!(stage = "proof_verification", error_kind = "verification_timeout", timeout = ?cfg.verify_timeout, "ownership verification timed out");
+        metrics::counter!("ownership_proof.failure", "error" => "verification_timeout")
+            .increment(1);
+        return Err(OwnershipProofFailure::Unavailable);
+    };
+
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(ProofError::Verification(reason))) => {
+            warn!(stage = "proof_verification", error_kind = "invalid_proof", reason = %reason, "ownership proof rejected");
+            metrics::counter!("ownership_proof.rejected", "error" => "invalid_proof").increment(1);
+            return Err(OwnershipProofFailure::Rejected);
+        }
+        Ok(Err(err)) => {
+            error!(stage = "proof_verification", error_kind = "verifier_infra_error", error = %err, "ownership verification infrastructure failure");
+            metrics::counter!("ownership_proof.failure", "error" => "verifier_infra_error")
+                .increment(1);
+            return Err(OwnershipProofFailure::Unavailable);
+        }
+        Err(e) => {
+            error!(stage = "proof_verification", error_kind = "verification_error", error = %e, "ownership verification task failed");
+            metrics::counter!("ownership_proof.failure", "error" => "verification_error")
+                .increment(1);
+            return Err(OwnershipProofFailure::Unavailable);
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

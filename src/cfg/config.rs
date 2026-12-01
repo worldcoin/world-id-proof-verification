@@ -57,6 +57,9 @@ fn parse_web_issuer(value: &str) -> Result<String, &'static str> {
 ///     deployment_type: Default::default(),
 ///     web_challenge_issuer: None,
 ///     web_challenge_signing_key_id: None,
+///     web_challenge_signing_key_public_key: None,
+///     web_challenge_signing_key_rotation_id: None,
+///     web_challenge_signing_key_rotation_public_key: None,
 ///     dd_agent_host: "localhost".to_string(),
 ///     dd_agent_port: "8126".to_string(),
 ///     dd_statsd_port: "8125".to_string(),
@@ -109,6 +112,25 @@ pub struct Config {
     /// Immutable KMS key UUID, used both to sign and as the protected JWS kid.
     #[arg(long, env, required_if_eq("deployment_type", "web"))]
     pub web_challenge_signing_key_id: Option<Uuid>,
+    /// Ed25519 SPKI PEM public key for the active KMS signing key.
+    #[arg(
+        long,
+        env,
+        required_if_eq("deployment_type", "web"),
+        allow_hyphen_values = true
+    )]
+    pub web_challenge_signing_key_public_key: Option<String>,
+    /// Additional KMS key UUID trusted during web signing key rotation.
+    #[arg(long, env, requires = "web_challenge_signing_key_rotation_public_key")]
+    pub web_challenge_signing_key_rotation_id: Option<Uuid>,
+    /// Ed25519 SPKI PEM public key for the rotation key ID.
+    #[arg(
+        long,
+        env,
+        requires = "web_challenge_signing_key_rotation_id",
+        allow_hyphen_values = true
+    )]
+    pub web_challenge_signing_key_rotation_public_key: Option<String>,
     #[arg(long, env, default_value = "127.0.0.1")]
     pub dd_agent_host: String,
     /// Datadog Agent APM trace-intake port (used for spans/traces).
@@ -145,9 +167,9 @@ pub struct Config {
     /// Per-request deadline for the gateway call, as a humantime string (e.g. "2s", "500ms").
     #[arg(long, env, value_parser = humantime::parse_duration, default_value = "2s")]
     pub gateway_timeout: Duration,
-    /// Trusted JWT public keys for `POST /api/v4/verify`, as JSON:
-    /// `{"svc":{"current":"<PEM SPKI>","previous"?:"<PEM SPKI>"}}`. Required;
-    /// validated at startup so the route is never served unauthenticated.
+    /// Trusted ES256 public keys for backend callers of the ownership verification
+    /// routes, as JSON `{"svc":{"current":"<PEM SPKI>","previous"?:"<PEM SPKI>"}}`.
+    /// Required and validated at startup.
     #[arg(long, env)]
     pub jwt_trusted_keys: String,
     /// Hard ceiling on request body size, enforced before the body is fully
@@ -169,7 +191,7 @@ mod tests {
     use clap::error::ErrorKind;
 
     #[test]
-    fn web_deployment_requires_issuer_and_signing_key_id() {
+    fn web_deployment_requires_issuer_and_signing_key_pair() {
         let args = [
             "svc",
             "--gateway-url",
@@ -181,6 +203,7 @@ mod tests {
         assert_eq!(native.deployment_type, DeploymentType::Native);
         assert!(native.web_challenge_issuer.is_none());
         assert!(native.web_challenge_signing_key_id.is_none());
+        assert!(native.web_challenge_signing_key_public_key.is_none());
         assert_eq!(
             Config::try_parse_from(args.into_iter().chain(["--deployment-type", "unknown"]))
                 .unwrap_err()
@@ -203,12 +226,55 @@ mod tests {
             );
         }
 
-        let web = Config::try_parse_from(web_args.chain(issuer).chain(key)).unwrap();
+        let web_args = web_args.chain(issuer).chain(key);
+        assert_eq!(
+            Config::try_parse_from(web_args.clone()).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        let public_key = [
+            "--web-challenge-signing-key-public-key",
+            "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----",
+        ];
+        let web_args = web_args.chain(public_key);
+        let web = Config::try_parse_from(web_args.clone()).unwrap();
         assert_eq!(web.deployment_type, DeploymentType::Web);
         assert_eq!(web.web_challenge_issuer.as_deref(), Some(issuer[1]));
         assert_eq!(
             web.web_challenge_signing_key_id.unwrap().to_string(),
             key[1]
+        );
+        assert_eq!(
+            web.web_challenge_signing_key_public_key.as_deref(),
+            Some(public_key[1])
+        );
+
+        let rotation_id = [
+            "--web-challenge-signing-key-rotation-id",
+            "19412113-2e93-445e-bf11-a70c65f082e8",
+        ];
+        let rotation_public_key = [
+            "--web-challenge-signing-key-rotation-public-key",
+            "-----BEGIN PUBLIC KEY-----\nrotation\n-----END PUBLIC KEY-----",
+        ];
+        for incomplete in [rotation_id, rotation_public_key] {
+            assert_eq!(
+                Config::try_parse_from(web_args.clone().chain(incomplete))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::MissingRequiredArgument
+            );
+        }
+        let web =
+            Config::try_parse_from(web_args.chain(rotation_id).chain(rotation_public_key)).unwrap();
+        assert_eq!(
+            web.web_challenge_signing_key_rotation_id
+                .unwrap()
+                .to_string(),
+            rotation_id[1]
+        );
+        assert_eq!(
+            web.web_challenge_signing_key_rotation_public_key.as_deref(),
+            Some(rotation_public_key[1])
         );
     }
 
