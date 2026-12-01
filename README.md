@@ -29,6 +29,7 @@ The server listens on `HTTP_ADDR` (default `0.0.0.0:8080`).
 | `POST` | `/api/v1/verify`  | Verify a World ID / Semaphore proof against a challenge.         |
 | `POST` | `/api/v4/verify`  | Verify a World ID 4.x ownership proof against a single-use challenge. **Requires JWT auth** (`Authorization: Bearer`), see [Authentication](#authentication). |
 | `POST` | `/api/v4/zkp/challenge/{challenge_type}` | Issue a single-use challenge. Supported types: `enrollment`, `teedi_migration`. Request signing is optional during client migration; see below for enabling it in stage. |
+| `POST` | `/api/v4/zkp/web-challenge/{challenge_type}` | Issue a signed web challenge. Available when `DEPLOYMENT_TYPE=web`. |
 | `GET`  | `/health`         | Liveness check; returns service name and version (no dependency checks).  |
 | `GET`  | `/ready`          | Readiness check; `200` when the nonce-store Redis answers `PING`, `503` otherwise. |
 | `POST` | `/api/v1/gen`     | **Optional**, test/staging only — generate a proof. Disabled by default; enabled only when `ENABLE_PROOF_GEN_ENDPOINT=true`. |
@@ -113,7 +114,7 @@ The separate web deployment sets `DEPLOYMENT_TYPE=web`,
 key. Set `AWS_REGION` to the key's region and grant the pod identity permission
 to sign with that key.
 
-An empty `POST /api/v4/zkp/challenge/{challenge_type}` returns `201 Created`
+An empty `POST /api/v4/zkp/web-challenge/{challenge_type}` returns `201 Created`
 with `{"version":1,"challenge_token":"<compact JWS>"}`. The signed payload
 includes the requested `challenge_type` (`enrollment` or `teedi_migration`)
 and a fresh `nonce`. The token expires after one hour. Issuance uses KMS and

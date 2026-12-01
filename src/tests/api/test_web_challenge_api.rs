@@ -23,10 +23,10 @@ use world_id_proof_verification::{
 };
 
 use crate::tests::support::{
-    body_json, body_string, deps_with, post_empty, test_config, RootVerdict,
+    body_json, body_string, deps_with, post_empty, test_config, MockNonceStore, RootVerdict,
 };
 
-const ENROLLMENT_PATH: &str = "/api/v4/zkp/challenge/enrollment";
+const ENROLLMENT_PATH: &str = "/api/v4/zkp/web-challenge/enrollment";
 const ISSUER: &str = "https://web.test";
 const KEY_ID: &str = "c0897bd7-8842-43cd-9a58-76b0e65d3979";
 const TOKEN_TYPE: &str = "world-id-web-challenge-v1+jwt";
@@ -83,10 +83,10 @@ impl WebChallengeSigner for FailingSigner {
     }
 }
 
-fn web_app(signer: impl WebChallengeSigner + 'static) -> Router {
+fn web_app(signer: impl WebChallengeSigner + 'static, store: impl NonceStore + 'static) -> Router {
     let mut cfg = test_config();
     cfg.deployment_type = DeploymentType::Web;
-    let mut deps = deps_with(Arc::new(UnusedNonceStore), RootVerdict::Valid, true);
+    let mut deps = deps_with(Arc::new(store), RootVerdict::Valid, true);
     deps.web_challenge_issuer = Some(Arc::new(WebChallengeIssuer::new(
         ISSUER.to_owned(),
         KEY_ID.to_owned(),
@@ -97,7 +97,7 @@ fn web_app(signer: impl WebChallengeSigner + 'static) -> Router {
 
 async fn issue_and_verify(app: Router, public_key: &PKey<Public>, challenge_type: &str) -> Nonce {
     let before = Utc::now().timestamp();
-    let response = post_empty(app, &format!("/api/v4/zkp/challenge/{challenge_type}")).await;
+    let response = post_empty(app, &format!("/api/v4/zkp/web-challenge/{challenge_type}")).await;
     let after = Utc::now().timestamp();
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(response.headers().get(CACHE_CONTROL).unwrap(), "no-store");
@@ -153,7 +153,7 @@ async fn issues_fresh_signed_challenges_for_each_supported_type_without_app_atte
     let public_key =
         PKey::public_key_from_raw_bytes(&key.raw_public_key().unwrap(), openssl::pkey::Id::ED25519)
             .unwrap();
-    let app = web_app(TestSigner(key));
+    let app = web_app(TestSigner(key), UnusedNonceStore);
 
     for challenge_type in ["enrollment", "teedi_migration"] {
         let first = issue_and_verify(app.clone(), &public_key, challenge_type).await;
@@ -164,8 +164,8 @@ async fn issues_fresh_signed_challenges_for_each_supported_type_without_app_atte
 
 #[tokio::test]
 async fn web_mode_rejects_unknown_challenge_types_and_preserves_verify_auth() {
-    let app = web_app(FailingSigner);
-    let response = post_empty(app.clone(), "/api/v4/zkp/challenge/not_a_real_type").await;
+    let app = web_app(FailingSigner, UnusedNonceStore);
+    let response = post_empty(app.clone(), "/api/v4/zkp/web-challenge/not_a_real_type").await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     let response = post_empty(app, "/api/v4/verify").await;
@@ -173,8 +173,25 @@ async fn web_mode_rejects_unknown_challenge_types_and_preserves_verify_auth() {
 }
 
 #[tokio::test]
+async fn web_mode_keeps_native_challenge_response_at_original_path() {
+    let app = web_app(FailingSigner, MockNonceStore::empty());
+    let response = post_empty(app, "/api/v4/zkp/challenge/enrollment").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let challenge: api_types::ChallengeResponse = body_json(response).await;
+    assert!(challenge.nonce.parse::<Nonce>().is_ok());
+}
+
+#[tokio::test]
+async fn native_mode_does_not_expose_web_challenge_route() {
+    let deps = deps_with(Arc::new(UnusedNonceStore), RootVerdict::Valid, true);
+    let app = create_app(test_config(), deps);
+    let response = post_empty(app, ENROLLMENT_PATH).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn signer_failure_returns_503_without_token() {
-    let response = post_empty(web_app(FailingSigner), ENROLLMENT_PATH).await;
+    let response = post_empty(web_app(FailingSigner, UnusedNonceStore), ENROLLMENT_PATH).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(body_string(response).await.is_empty());
 }

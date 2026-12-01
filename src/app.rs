@@ -112,8 +112,8 @@ impl FromRef<AppState> for OwnershipVerificationState {
 /// * `POST /api/v1/verify` — verify a Semaphore inclusion proof against a challenge.
 /// * `POST /api/v4/verify` — verify a 4.x ownership proof against a single-use
 ///   challenge. Requires a valid `Authorization: Bearer` ES256 JWT.
-/// * `POST /api/v4/zkp/challenge/{challenge_type}` — issue a challenge for the
-///   requested type. Web deployments return signed challenges.
+/// * `POST /api/v4/zkp/challenge/{challenge_type}` — issue a single-use native challenge.
+/// * `POST /api/v4/zkp/web-challenge/{challenge_type}` — issue a signed challenge in web mode.
 /// * `GET /health` — liveness (service name and version).
 /// * `GET /ready` — readiness (nonce-store Redis `PING`).
 /// * `POST /api/v1/gen` — optional, registered only when `enable_proof_gen_endpoint`.
@@ -124,13 +124,7 @@ impl FromRef<AppState> for OwnershipVerificationState {
 pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
     let logging_config = cfg.clone();
     let enable_proof_gen_endpoint = cfg.enable_proof_gen_endpoint;
-    let challenge_handler = match cfg.deployment_type {
-        DeploymentType::Native => post(issue_challenge),
-        DeploymentType::Web => post(issue_web_challenge).with_state(
-            deps.web_challenge_issuer
-                .expect("web deployment requires a web challenge issuer"),
-        ),
-    };
+    let web_mode = cfg.deployment_type == DeploymentType::Web;
     let verification_slots = Arc::new(Semaphore::new(cfg.verification_concurrency.get()));
     let state = AppState {
         cfg,
@@ -146,7 +140,20 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
     let mut app = Router::new()
         .route("/api/v1/verify", post(verify_proof))
         .route("/api/v4/verify", post(verify_ownership))
-        .route("/api/v4/zkp/challenge/{challenge_type}", challenge_handler);
+        .route(
+            "/api/v4/zkp/challenge/{challenge_type}",
+            post(issue_challenge),
+        );
+
+    if web_mode {
+        app = app.route(
+            "/api/v4/zkp/web-challenge/{challenge_type}",
+            post(issue_web_challenge).with_state(
+                deps.web_challenge_issuer
+                    .expect("web deployment requires a web challenge issuer"),
+            ),
+        );
+    }
 
     if enable_proof_gen_endpoint {
         let generator: DynProofGenerator = Arc::new(SemaphoreProofGenerator);
