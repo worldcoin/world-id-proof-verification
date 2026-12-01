@@ -2,7 +2,24 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use reqwest::Url;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum DeploymentType {
+    #[default]
+    Native,
+    Web,
+}
+
+fn parse_web_issuer(value: &str) -> Result<String, &'static str> {
+    let url = Url::parse(value).map_err(|_| "expected a canonical HTTPS origin")?;
+    if url.scheme() != "https" || url.origin().ascii_serialization() != value {
+        return Err("expected a canonical HTTPS origin");
+    }
+    Ok(value.to_string())
+}
 
 /// A struct representing the configuration options for the proof verification service.
 ///
@@ -37,6 +54,9 @@ use clap::Parser;
 ///     srv_env: "prod".to_string(),
 ///     srv_name: "world-id-proof-verification".to_string(),
 ///     srv_version: "1.0.0".to_string(),
+///     deployment_type: Default::default(),
+///     web_challenge_issuer: None,
+///     web_challenge_signing_key_id: None,
 ///     dd_agent_host: "localhost".to_string(),
 ///     dd_agent_port: "8126".to_string(),
 ///     dd_statsd_port: "8125".to_string(),
@@ -81,6 +101,14 @@ pub struct Config {
     pub srv_name: String,
     #[arg(long, env, default_value = option_env!("CARGO_PKG_VERSION"))]
     pub srv_version: String,
+    #[arg(long, env, value_enum, default_value = "native")]
+    pub deployment_type: DeploymentType,
+    /// Canonical public HTTPS origin used as the signed web challenge issuer.
+    #[arg(long, env, required_if_eq("deployment_type", "web"), value_parser = parse_web_issuer)]
+    pub web_challenge_issuer: Option<String>,
+    /// Immutable KMS key UUID, used both to sign and as the protected JWS kid.
+    #[arg(long, env, required_if_eq("deployment_type", "web"))]
+    pub web_challenge_signing_key_id: Option<Uuid>,
     #[arg(long, env, default_value = "127.0.0.1")]
     pub dd_agent_host: String,
     /// Datadog Agent APM trace-intake port (used for spans/traces).
@@ -138,6 +166,63 @@ pub const TREE_DEPTH: usize = 30;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn web_deployment_requires_issuer_and_signing_key_id() {
+        let args = [
+            "svc",
+            "--gateway-url",
+            "http://gateway.test",
+            "--jwt-trusted-keys",
+            "{}",
+        ];
+        let native = Config::try_parse_from(args).unwrap();
+        assert_eq!(native.deployment_type, DeploymentType::Native);
+        assert!(native.web_challenge_issuer.is_none());
+        assert!(native.web_challenge_signing_key_id.is_none());
+        assert_eq!(
+            Config::try_parse_from(args.into_iter().chain(["--deployment-type", "unknown"]))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidValue
+        );
+
+        let web_args = args.into_iter().chain(["--deployment-type", "web"]);
+        let issuer = ["--web-challenge-issuer", "https://web-verifier.example.org"];
+        let key = [
+            "--web-challenge-signing-key-id",
+            "b192fbaa-1a54-4b54-a4b3-c04488a3a624",
+        ];
+        for incomplete in [issuer, key] {
+            assert_eq!(
+                Config::try_parse_from(web_args.clone().chain(incomplete))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::MissingRequiredArgument
+            );
+        }
+
+        let web = Config::try_parse_from(web_args.chain(issuer).chain(key)).unwrap();
+        assert_eq!(web.deployment_type, DeploymentType::Web);
+        assert_eq!(web.web_challenge_issuer.as_deref(), Some(issuer[1]));
+        assert_eq!(
+            web.web_challenge_signing_key_id.unwrap().to_string(),
+            key[1]
+        );
+    }
+
+    #[test]
+    fn web_issuer_requires_a_canonical_https_origin() {
+        for invalid in [
+            "http://web-verifier.example.org",
+            "https://web-verifier.example.org/enrollment",
+            "https://user@web-verifier.example.org",
+            "https://web-verifier.example.org?q=1",
+        ] {
+            assert!(parse_web_issuer(invalid).is_err());
+        }
+    }
 
     #[test]
     fn http_listener_preserves_default_and_supports_loopback() {

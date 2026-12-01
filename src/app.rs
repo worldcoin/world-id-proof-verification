@@ -1,9 +1,9 @@
-use crate::api::challenge_api::issue_challenge;
+use crate::api::challenge_api::{issue_challenge, issue_web_challenge};
 use crate::api::generation_api::gen_proof;
 use crate::api::health_api::{health_check, ready_check};
 use crate::api::ownership_api::{verify_ownership, OwnershipVerificationState};
 use crate::api::verification_api::verify_proof;
-use crate::cfg::config::Config;
+use crate::cfg::config::{Config, DeploymentType};
 use crate::observability::{log_request, request_span};
 use crate::services::challenge_generator::{DynChallengeGenerator, OsRngChallengeGenerator};
 use crate::services::gateway_service::GatewayService;
@@ -12,6 +12,7 @@ use crate::services::nonce_store::DynNonceStore;
 use crate::services::ownership_proof_verifier::DynOwnershipProofVerifier;
 use crate::services::proof_generator::{DynProofGenerator, SemaphoreProofGenerator};
 use crate::services::proof_verifier::DynProofVerifier;
+use crate::services::web_challenge_issuer::WebChallengeIssuer;
 use axum::extract::FromRef;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -28,6 +29,7 @@ pub struct AppDeps {
     pub gateway: Arc<GatewayService>,
     pub ownership_verifier: DynOwnershipProofVerifier,
     pub jwt_keys: Arc<JwtKeyStore>,
+    pub web_challenge_issuer: Option<Arc<WebChallengeIssuer>>,
 }
 
 /// Shared application state cloned into each request by axum. Handlers pull the
@@ -105,15 +107,15 @@ impl FromRef<AppState> for OwnershipVerificationState {
     }
 }
 
-/// Builds the axum `Router` for the proof verification service, wiring the shared
-/// dependencies via `State` and registering the routes:
+/// Builds the axum `Router` for the proof verification service.
 ///
 /// * `POST /api/v1/verify` — verify a Semaphore inclusion proof against a challenge.
 /// * `POST /api/v4/verify` — verify a 4.x ownership proof against a single-use
 ///   challenge. Requires a valid `Authorization: Bearer` ES256 JWT.
-/// * `POST /api/v4/zkp/challenge/{challenge_type}` — issue a single-use challenge.
-/// * `GET  /health` — liveness (service name and version).
-/// * `GET  /ready` — readiness (nonce-store Redis `PING`).
+/// * `POST /api/v4/zkp/challenge/{challenge_type}` — issue a challenge for the
+///   requested type. Web deployments return signed challenges.
+/// * `GET /health` — liveness (service name and version).
+/// * `GET /ready` — readiness (nonce-store Redis `PING`).
 /// * `POST /api/v1/gen` — optional, registered only when `enable_proof_gen_endpoint`.
 ///
 /// The `TraceLayer` provides the per-request span and extracts Datadog trace
@@ -122,6 +124,13 @@ impl FromRef<AppState> for OwnershipVerificationState {
 pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
     let logging_config = cfg.clone();
     let enable_proof_gen_endpoint = cfg.enable_proof_gen_endpoint;
+    let challenge_handler = match cfg.deployment_type {
+        DeploymentType::Native => post(issue_challenge),
+        DeploymentType::Web => post(issue_web_challenge).with_state(
+            deps.web_challenge_issuer
+                .expect("web deployment requires a web challenge issuer"),
+        ),
+    };
     let verification_slots = Arc::new(Semaphore::new(cfg.verification_concurrency.get()));
     let state = AppState {
         cfg,
@@ -137,10 +146,7 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
     let mut app = Router::new()
         .route("/api/v1/verify", post(verify_proof))
         .route("/api/v4/verify", post(verify_ownership))
-        .route(
-            "/api/v4/zkp/challenge/{challenge_type}",
-            post(issue_challenge),
-        );
+        .route("/api/v4/zkp/challenge/{challenge_type}", challenge_handler);
 
     if enable_proof_gen_endpoint {
         let generator: DynProofGenerator = Arc::new(SemaphoreProofGenerator);

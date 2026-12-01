@@ -105,6 +105,24 @@ supplied integrity token and matching request key. The stage CI example needs
 only the CI issuer private key and generates request credentials in memory. See
 [client usage and CI setup](client/README.md).
 
+### Web challenges
+
+The separate web deployment sets `DEPLOYMENT_TYPE=web`,
+`WEB_CHALLENGE_ISSUER` to its canonical HTTPS origin, and
+`WEB_CHALLENGE_SIGNING_KEY_ID` to the UUID of its dedicated AWS KMS Ed25519
+key. Set `AWS_REGION` to the key's region and grant the pod identity permission
+to sign with that key.
+
+An empty `POST /api/v4/zkp/challenge/{challenge_type}` returns `201 Created`
+with `{"version":1,"challenge_token":"<compact JWS>"}`. The signed payload
+includes the requested `challenge_type` (`enrollment` or `teedi_migration`)
+and a fresh `nonce`. The token expires after one hour. Issuance uses KMS and
+makes zero nonce-store calls.
+
+For web enrollment, the browser reads `nonce` from the signed payload,
+generates the ownership proof for `web|enrollment`, and forwards the original
+token as `world_id_challenge_token`.
+
 ### Example
 
 ```bash

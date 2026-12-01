@@ -44,6 +44,13 @@ pub struct ChallengeResponse {
     pub expires_at: DateTime<Utc>,
 }
 
+/// A signed challenge issued on the web deployment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebChallengeResponse {
+    pub version: u8,
+    pub challenge_token: String,
+}
+
 /// Body of `POST /api/v4/verify`.
 ///
 /// The freshness nonce and challenge type are not in this body. Both live in

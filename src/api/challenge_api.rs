@@ -1,11 +1,14 @@
+use std::sync::Arc;
+
 use crate::cfg::config::Config;
 use crate::models::challenge_model::{ChallengeType, NonceObject};
 use crate::observability::RequestLogSpan;
 use crate::services::challenge_generator::DynChallengeGenerator;
 use crate::services::nonce_store::{DynNonceStore, NonceStoreError};
+use crate::services::web_challenge_issuer::WebChallengeIssuer;
 use axum::{
     extract::{rejection::PathRejection, Path, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Extension, Json,
 };
@@ -84,4 +87,37 @@ pub async fn issue_challenge(
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+#[instrument(skip_all)]
+pub async fn issue_web_challenge(
+    State(issuer): State<Arc<WebChallengeIssuer>>,
+    Extension(request_log): Extension<RequestLogSpan>,
+    Path(challenge_type): Path<ChallengeType>,
+) -> Response {
+    request_log.record_challenge_type(challenge_type);
+    let response = match issuer.issue(challenge_type).await {
+        Ok(challenge_token) => {
+            metrics::counter!("web_challenge.issued").increment(1);
+            (
+                StatusCode::CREATED,
+                Json(api_types::WebChallengeResponse {
+                    version: 1,
+                    challenge_token,
+                }),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            let error_kind = error.kind();
+            error!(stage = "web_challenge_issue", error_kind, %error, "web challenge issuance failed");
+            metrics::counter!("web_challenge.failure", "error" => error_kind).increment(1);
+            if error.is_unavailable() {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
