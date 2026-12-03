@@ -1,4 +1,4 @@
-image: "ghcr.io/worldcoin/world-id-proof-verification:b7740d21e47ca11ef0eb5cc9868586b5402985c8@sha256:c5abd1fac998d6bbac1534197b67cae255e3f09d8661c65c0d5cdad03c586b2b"
+image: "ghcr.io/worldcoin/world-id-proof-verification:v1.1.0@sha256:55526c99d9b4632ff7542551e145b083ccaddd321dde585cca2559eeaa6daa77"
 
 replicaCount: 2
 strategy:
