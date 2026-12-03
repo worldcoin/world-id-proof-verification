@@ -1,6 +1,5 @@
 # Challenge requests require signing through attested-proxy.
-image: "ghcr.io/worldcoin/world-id-proof-verification:v1.0.0@sha256:2709be5bc8540e04895d187d55bea845ba6c03ed05e557156321448638a29a81"
-
+image: "ghcr.io/worldcoin/world-id-proof-verification:v1.1.0@sha256:55526c99d9b4632ff7542551e145b083ccaddd321dde585cca2559eeaa6daa77"
 replicaCount: 6
 
 # Override the chart's small-deployment strategy to retain serving replicas.
