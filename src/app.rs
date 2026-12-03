@@ -17,11 +17,13 @@ use crate::services::proof_verifier::DynProofVerifier;
 use crate::services::web_challenge_issuer::WebChallengeIssuer;
 use crate::services::web_challenge_verifier::WebChallengeVerifier;
 use axum::extract::FromRef;
+use axum::http::{header, Method, StatusCode};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use std::sync::Arc;
 use telemetry_batteries::tracing::middleware::TraceLayer;
 use tokio::sync::Semaphore;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Shared dependencies of the verify endpoints, built once in `main`.
 /// Injectable so tests can substitute in-memory fakes.
@@ -159,10 +161,20 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
 
     if web_mode {
         let web = deps.web.expect("web deployment requires web dependencies");
+        let mut challenge = post(issue_web_challenge);
+        if let Some(origin) = state.cfg.web_challenge_allowed_origin.clone() {
+            let cors = CorsLayer::new()
+                .allow_origin(AllowOrigin::list([origin]))
+                .allow_methods([Method::POST])
+                .allow_headers([header::CONTENT_TYPE]);
+            challenge = challenge
+                .options(|| async { StatusCode::NO_CONTENT })
+                .route_layer(cors);
+        }
         app = app
             .route(
                 "/api/v4/zkp/web-challenge/{challenge_type}",
-                post(issue_web_challenge).with_state(web.challenge_issuer),
+                challenge.with_state(web.challenge_issuer),
             )
             .route(
                 "/api/v4/web/verify",
