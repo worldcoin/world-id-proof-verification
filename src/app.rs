@@ -31,8 +31,13 @@ pub struct AppDeps {
     pub gateway: Arc<GatewayService>,
     pub ownership_verifier: DynOwnershipProofVerifier,
     pub jwt_keys: Arc<JwtKeyStore>,
-    pub web_challenge_issuer: Option<Arc<WebChallengeIssuer>>,
-    pub web_verification: Option<WebVerificationDeps>,
+    pub web: Option<WebDeps>,
+}
+
+#[derive(Clone)]
+pub struct WebDeps {
+    pub challenge_issuer: Arc<WebChallengeIssuer>,
+    pub verification: WebVerificationDeps,
 }
 
 /// Shared application state cloned into each request by axum. Handlers pull the
@@ -101,7 +106,7 @@ impl FromRef<AppState> for Arc<JwtKeyStore> {
 impl FromRef<AppState> for OwnershipVerificationState {
     fn from_ref(state: &AppState) -> Self {
         Self {
-            cfg: state.cfg.clone(),
+            verify_timeout: state.cfg.verify_timeout,
             gateway: state.gateway.clone(),
             verifier: state.ownership_verifier.clone(),
             verification_slots: state.verification_slots.clone(),
@@ -152,20 +157,15 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
     let mut app = Router::new();
 
     if web_mode {
+        let web = deps.web.expect("web deployment requires web dependencies");
         app = app
             .route(
                 "/api/v4/zkp/web-challenge/{challenge_type}",
-                post(issue_web_challenge).with_state(
-                    deps.web_challenge_issuer
-                        .expect("web deployment requires a web challenge issuer"),
-                ),
+                post(issue_web_challenge).with_state(web.challenge_issuer),
             )
             .route(
                 "/api/v4/web/verify",
-                post(verify_web_ownership)
-                    .layer(Extension(deps.web_verification.expect(
-                        "web deployment requires web verification dependencies",
-                    ))),
+                post(verify_web_ownership).layer(Extension(web.verification)),
             );
     } else {
         app = app

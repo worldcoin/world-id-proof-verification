@@ -22,8 +22,6 @@ The default deployment mode is `DEPLOYMENT_TYPE=native`.
 | `POST` | `/api/v4/zkp/challenge/{challenge_type}` | Issue a Redis-backed challenge for `enrollment` or `teedi_migration`. See [challenge request signing](#challenge-request-signing). |
 | `POST` | `/api/v4/verify` | Verify a v4 ownership proof using a challenge UUID. Requires an [ES256 service JWT](#authentication). |
 | `POST` | `/api/v1/gen` | Generate a test proof when `ENABLE_PROOF_GEN_ENDPOINT=true`. |
-| `GET` | `/health` | Return service name and version for liveness. |
-| `GET` | `/ready` | Return `200` when Redis answers `PING` and `503` otherwise. |
 
 ### Semaphore verification
 
@@ -131,8 +129,6 @@ Set `DEPLOYMENT_TYPE=web` to serve the web API and health probes.
 |---|---|---|
 | `POST` | `/api/v4/zkp/web-challenge/{challenge_type}` | Issue a signed web challenge for `enrollment` or `teedi_migration`. |
 | `POST` | `/api/v4/web/verify` | Verify a web enrollment ownership proof and redeem its challenge. Requires a trusted backend caller JWT. |
-| `GET` | `/health` | Return service name and version for liveness. |
-| `GET` | `/ready` | Return `200` when Redis answers `PING` and `503` otherwise. |
 
 ### Web challenges
 
@@ -157,8 +153,9 @@ ownership proof CBOR.
 
 The verifier validates the signed enrollment challenge and checks Redis for
 a prior claim before decoding and verifying the proof for `web|enrollment`.
-After proof verification succeeds, it atomically claims the nonce until the
-signed expiry. A successful claim returns
+After the proof passes, Redis uses its own clock to check expiry and claim the
+nonce in one atomic operation. The claim is stored until the signed expiry.
+A successful claim returns
 `200 {"msg":"proof_accepted","credential_sub":"<verified subject>"}`.
 `401` carries `unauthorized` for service auth or `proof_rejected` for rejected
 evidence or replay. Malformed input returns `400`, oversized input returns
@@ -186,6 +183,15 @@ interoperability check:
 cargo test --locked --bin world-id-proof-verification \
   kms_signed_web_challenge_verifies_locally -- --ignored
 ```
+
+## Health probes
+
+Both deployment modes serve these probes.
+
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/health` | Return service name and version for liveness. |
+| `GET` | `/ready` | Return `200` when Redis answers `PING` and `503` otherwise. |
 
 ## Build
 

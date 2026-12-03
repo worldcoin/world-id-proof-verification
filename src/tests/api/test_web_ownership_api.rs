@@ -1,8 +1,5 @@
 use std::{
-    sync::{
-        atomic::{AtomicI64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -10,62 +7,40 @@ use async_trait::async_trait;
 use aws_sdk_kms::config::retry::RetryConfig;
 use axum::{http::StatusCode, response::Response, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, Utc};
-use openssl::{
-    pkey::{PKey, Private},
-    sign::Signer,
-};
+use chrono::Utc;
+use openssl::pkey::PKey;
 use serde_json::{json, Value};
 use tokio::sync::Barrier;
 use world_id_primitives::FieldElement;
 use world_id_proof::{artifacts::ZkArtifactSource, ProofError, WhirR1CSProof};
 use world_id_proof_verification::{
-    api::ownership_api::WebVerificationDeps,
     app::create_app,
-    cfg::config::DeploymentType,
     models::{
         challenge_model::{ChallengeType, Nonce},
         ownership_model::{CredentialSub, OwnershipProof},
     },
     services::{
         nonce_store::{NonceStoreError, WebChallengeClaim, WebChallengeReplayStore},
-        ownership_proof_verifier::{DynOwnershipProofVerifier, OwnershipProofVerifier},
-        web_challenge_issuer::{
-            KmsWebChallengeSigner, WebChallengeIssueError, WebChallengeIssuer, WebChallengeSigner,
-        },
+        ownership_proof_verifier::OwnershipProofVerifier,
+        web_challenge_issuer::{KmsWebChallengeSigner, WebChallengeIssuer},
         web_challenge_verifier::WebChallengeVerifier,
     },
 };
 
 use crate::tests::support::{
-    body_json, deps_with_verifier, encode_proof, mock_deps, post_empty, post_json_authed,
-    post_raw_authed, sign_token, svc_a_current_priv, test_config, valid_bearer, MockNonceStore,
-    RootVerdict,
+    body_json, create_web_app, deps_with_verifier, encode_proof, mock_deps, post_empty,
+    post_json_authed, post_raw_authed, sign_token, svc_a_current_priv, test_config, valid_bearer,
+    MockNonceStore, RootVerdict, TestWebChallengeSigner,
 };
 
 const VERIFY_PATH: &str = "/api/v4/web/verify";
-const ISSUER: &str = "https://web.test";
-const KEY_ID: &str = "c0897bd7-8842-43cd-9a58-76b0e65d3979";
 const WEB_ENROLLMENT_CONTEXT: &[u8] = b"web|enrollment";
-
-struct TestSigner(PKey<Private>);
-
-#[async_trait]
-impl WebChallengeSigner for TestSigner {
-    async fn sign(&self, signing_input: &[u8]) -> Result<[u8; 64], WebChallengeIssueError> {
-        let mut signer = Signer::new_without_digest(&self.0).unwrap();
-        let mut signature = [0; 64];
-        assert_eq!(
-            signer.sign_oneshot(&mut signature, signing_input).unwrap(),
-            signature.len()
-        );
-        Ok(signature)
-    }
-}
 
 #[derive(Default)]
 struct TestReplayStore {
     claims: Mutex<Vec<(Nonce, i64)>>,
+    claim_attempts: Mutex<Vec<(Nonce, i64)>>,
+    expire_at_claim: bool,
     fail: bool,
     fail_check: bool,
     check_barrier: Option<Barrier>,
@@ -94,15 +69,21 @@ impl WebChallengeReplayStore for TestReplayStore {
         nonce: Nonce,
         expires_at: i64,
     ) -> Result<WebChallengeClaim, NonceStoreError> {
+        self.claim_attempts
+            .lock()
+            .unwrap()
+            .push((nonce, expires_at));
         if self.fail {
             return Err(NonceStoreError::Backend("mock replay store failure".into()));
         }
+        if self.expire_at_claim {
+            return Ok(WebChallengeClaim::Expired);
+        }
         let mut claims = self.claims.lock().unwrap();
-        let replayed = claims.iter().any(|(claimed, _)| *claimed == nonce);
-        claims.push((nonce, expires_at));
-        if replayed {
+        if claims.iter().any(|(claimed, _)| *claimed == nonce) {
             Ok(WebChallengeClaim::AlreadyClaimed)
         } else {
+            claims.push((nonce, expires_at));
             Ok(WebChallengeClaim::Claimed)
         }
     }
@@ -148,37 +129,19 @@ impl OwnershipProofVerifier for BindingVerifier {
 }
 
 fn web_app(root: RootVerdict, replay_store: Arc<TestReplayStore>) -> Router {
-    web_app_with_verifier(
-        root,
-        replay_store,
-        Arc::new(TestSigner(PKey::generate_ed25519().unwrap())),
-        Arc::new(BindingVerifier),
-    )
-}
-
-fn web_app_with_verifier(
-    root: RootVerdict,
-    replay_store: Arc<TestReplayStore>,
-    signer: Arc<TestSigner>,
-    verifier: DynOwnershipProofVerifier,
-) -> Router {
-    let public_key = String::from_utf8(signer.0.public_key_to_pem().unwrap()).unwrap();
-    let mut cfg = test_config();
-    cfg.deployment_type = DeploymentType::Web;
-    let mut deps = deps_with_verifier(Arc::new(MockNonceStore::empty()), root, verifier);
-    deps.web_challenge_issuer = Some(Arc::new(WebChallengeIssuer::new(
-        ISSUER.to_owned(),
-        KEY_ID.to_owned(),
-        signer,
-    )));
-    deps.web_verification = Some(WebVerificationDeps {
-        challenge_verifier: Arc::new(
-            WebChallengeVerifier::new(ISSUER, (KEY_ID.parse().unwrap(), &public_key), None)
-                .unwrap(),
+    let key = PKey::generate_ed25519().unwrap();
+    let public_key = key.public_key_to_pem().unwrap();
+    create_web_app(
+        test_config(),
+        deps_with_verifier(
+            Arc::new(MockNonceStore::empty()),
+            root,
+            Arc::new(BindingVerifier),
         ),
+        TestWebChallengeSigner(key),
+        &public_key,
         replay_store,
-    });
-    create_app(cfg, deps)
+    )
 }
 
 async fn issue(app: Router, challenge_type: ChallengeType) -> (String, Nonce, i64) {
@@ -333,77 +296,28 @@ async fn concurrent_redemption_accepts_exactly_one_request() {
     };
     assert_eq!(accepted.status(), StatusCode::OK);
     assert_rejected(rejected).await;
-    assert_eq!(*store.claims.lock().unwrap(), vec![(nonce, expires_at); 2]);
-}
-
-struct ExpiryVerifier {
-    exp: DateTime<Utc>,
-    completed_at: AtomicI64,
-}
-
-impl OwnershipProofVerifier for ExpiryVerifier {
-    fn verify(
-        &self,
-        proof: &OwnershipProof,
-        nonce: FieldElement,
-        sub: CredentialSub,
-        context: FieldElement,
-        artifacts: &dyn ZkArtifactSource,
-    ) -> Result<(), ProofError> {
-        let started_at = Utc::now();
-        assert!(started_at < self.exp, "proof must begin before expiry");
-        BindingVerifier.verify(proof, nonce, sub, context, artifacts)?;
-        let remaining = (self.exp - started_at).to_std().unwrap();
-        std::thread::sleep((remaining + Duration::from_millis(10)).min(Duration::from_secs(2)));
-        self.completed_at
-            .store(Utc::now().timestamp(), Ordering::SeqCst);
-        Ok(())
-    }
+    assert_eq!(
+        *store.claim_attempts.lock().unwrap(),
+        vec![(nonce, expires_at); 2]
+    );
+    assert_eq!(*store.claims.lock().unwrap(), vec![(nonce, expires_at)]);
 }
 
 #[tokio::test]
-async fn challenge_expiring_during_proof_verification_is_rejected_without_claim() {
-    let signer = Arc::new(TestSigner(PKey::generate_ed25519().unwrap()));
-    let store = Arc::new(TestReplayStore::default());
-    let bearer = valid_bearer();
-    let nonce = Nonce::from(123u64);
-    let exp = Utc::now().timestamp() + 2;
-    let verifier = Arc::new(ExpiryVerifier {
-        exp: DateTime::from_timestamp(exp, 0).unwrap(),
-        completed_at: AtomicI64::new(0),
+async fn expired_claim_is_rejected_after_proof_verification() {
+    let store = Arc::new(TestReplayStore {
+        expire_at_claim: true,
+        ..TestReplayStore::default()
     });
-    let app = web_app_with_verifier(
-        RootVerdict::Valid,
-        store.clone(),
-        signer.clone(),
-        verifier.clone(),
-    );
-
-    let header = json!({"alg": "Ed25519", "kid": KEY_ID, "typ": "world-id-web-challenge-v1+jwt"});
-    let claims = json!({
-        "iss": ISSUER,
-        "aud": "web-face-signup-service",
-        "challenge_type": "enrollment",
-        "nonce": nonce.to_string(),
-        "iat": exp - 3600,
-        "exp": exp,
-    });
-    let signing_input = format!(
-        "{}.{}",
-        URL_SAFE_NO_PAD.encode(header.to_string()),
-        URL_SAFE_NO_PAD.encode(claims.to_string())
-    );
-    let signature = signer.sign(signing_input.as_bytes()).await.unwrap();
-    let token = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature));
+    let app = web_app(RootVerdict::Valid, store.clone());
+    let (token, nonce, expires_at) = issue(app.clone(), ChallengeType::Enrollment).await;
     let request = request(&token, nonce, WEB_ENROLLMENT_CONTEXT);
-    let response = tokio::time::timeout(
-        Duration::from_secs(3),
-        post_json_authed(app, VERIFY_PATH, &request, &bearer),
-    )
-    .await
-    .expect("proof verification must finish within three seconds");
-    assert!(verifier.completed_at.load(Ordering::SeqCst) >= exp);
+    let response = post_json_authed(app, VERIFY_PATH, &request, &valid_bearer()).await;
     assert_rejected(response).await;
+    assert_eq!(
+        *store.claim_attempts.lock().unwrap(),
+        vec![(nonce, expires_at)]
+    );
     assert!(store.claims.lock().unwrap().is_empty());
 }
 

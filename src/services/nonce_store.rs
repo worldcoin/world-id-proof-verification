@@ -90,6 +90,8 @@ pub trait WebChallengeReplayStore: Send + Sync {
     async fn is_claimed(&self, nonce: Nonce) -> Result<bool, NonceStoreError>;
 
     /// `expires_at` is the exclusive expiration time in Unix seconds.
+    /// The store checks expiry at claim time using its own clock and returns
+    /// `Expired` without creating a claim if the challenge has expired.
     async fn claim(
         &self,
         nonce: Nonce,

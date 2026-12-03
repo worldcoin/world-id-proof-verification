@@ -8,29 +8,26 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use openssl::{
-    pkey::{PKey, Private, Public},
-    sign::{Signer, Verifier},
+    pkey::{PKey, Public},
+    sign::Verifier,
 };
 use serde_json::{json, Value};
 use world_id_proof_verification::{
-    api::ownership_api::WebVerificationDeps,
     app::create_app,
-    cfg::config::DeploymentType,
     models::challenge_model::{ChallengeId, Nonce, NonceObject},
     services::{
         nonce_store::{NonceStore, NonceStoreError, WebChallengeClaim, WebChallengeReplayStore},
-        web_challenge_issuer::{WebChallengeIssueError, WebChallengeIssuer, WebChallengeSigner},
-        web_challenge_verifier::WebChallengeVerifier,
+        web_challenge_issuer::{WebChallengeIssueError, WebChallengeSigner},
     },
 };
 
 use crate::tests::support::{
-    body_json, body_string, deps_with, get, post_empty, test_config, MockNonceStore, RootVerdict,
+    body_json, body_string, create_web_app, deps_with, get, post_empty, test_config,
+    MockNonceStore, RootVerdict, TestWebChallengeSigner, TEST_WEB_CHALLENGE_ISSUER,
+    TEST_WEB_CHALLENGE_KEY_ID,
 };
 
 const ENROLLMENT_PATH: &str = "/api/v4/zkp/web-challenge/enrollment";
-const ISSUER: &str = "https://web.test";
-const KEY_ID: &str = "c0897bd7-8842-43cd-9a58-76b0e65d3979";
 const TOKEN_TYPE: &str = "world-id-web-challenge-v1+jwt";
 const AUDIENCE: &str = "web-face-signup-service";
 const LIFETIME_SECONDS: i64 = 3600;
@@ -76,21 +73,6 @@ impl WebChallengeReplayStore for UnusedNonceStore {
     }
 }
 
-struct TestSigner(PKey<Private>);
-
-#[async_trait]
-impl WebChallengeSigner for TestSigner {
-    async fn sign(&self, signing_input: &[u8]) -> Result<[u8; 64], WebChallengeIssueError> {
-        let mut signer = Signer::new_without_digest(&self.0).unwrap();
-        let mut signature = [0; 64];
-        assert_eq!(
-            signer.sign_oneshot(&mut signature, signing_input).unwrap(),
-            64
-        );
-        Ok(signature)
-    }
-}
-
 struct FailingSigner;
 
 #[async_trait]
@@ -106,23 +88,15 @@ fn web_app(
     public_key_pem: Vec<u8>,
 ) -> Router {
     let mut cfg = test_config();
-    cfg.deployment_type = DeploymentType::Web;
     // Exercise web routing even when the native proof generator is enabled in config.
     cfg.enable_proof_gen_endpoint = true;
-    let mut deps = deps_with(Arc::new(store), RootVerdict::Valid, true);
-    deps.web_challenge_issuer = Some(Arc::new(WebChallengeIssuer::new(
-        ISSUER.to_owned(),
-        KEY_ID.to_owned(),
-        Arc::new(signer),
-    )));
-    let public_key = std::str::from_utf8(&public_key_pem).unwrap();
-    deps.web_verification = Some(WebVerificationDeps {
-        challenge_verifier: Arc::new(
-            WebChallengeVerifier::new(ISSUER, (KEY_ID.parse().unwrap(), public_key), None).unwrap(),
-        ),
-        replay_store: Arc::new(UnusedNonceStore),
-    });
-    create_app(cfg, deps)
+    create_web_app(
+        cfg,
+        deps_with(Arc::new(store), RootVerdict::Valid, true),
+        signer,
+        &public_key_pem,
+        Arc::new(UnusedNonceStore),
+    )
 }
 
 fn failing_web_app(store: impl NonceStore + 'static) -> Router {
@@ -155,7 +129,7 @@ async fn issue_and_verify(app: Router, public_key: &PKey<Public>, challenge_type
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded_header).unwrap()).unwrap();
     assert_eq!(
         protected,
-        json!({"alg": "Ed25519", "kid": KEY_ID, "typ": TOKEN_TYPE})
+        json!({"alg": "Ed25519", "kid": TEST_WEB_CHALLENGE_KEY_ID, "typ": TOKEN_TYPE})
     );
 
     let claims: Value =
@@ -171,7 +145,7 @@ async fn issue_and_verify(app: Router, public_key: &PKey<Public>, challenge_type
     assert_eq!(
         claims,
         json!({
-            "iss": ISSUER,
+            "iss": TEST_WEB_CHALLENGE_ISSUER,
             "aud": AUDIENCE,
             "challenge_type": challenge_type,
             "iat": issued_at,
@@ -189,7 +163,7 @@ async fn issues_fresh_signed_challenges_for_each_supported_type_without_app_atte
         PKey::public_key_from_raw_bytes(&key.raw_public_key().unwrap(), openssl::pkey::Id::ED25519)
             .unwrap();
     let app = web_app(
-        TestSigner(key),
+        TestWebChallengeSigner(key),
         UnusedNonceStore,
         public_key.public_key_to_pem().unwrap(),
     );

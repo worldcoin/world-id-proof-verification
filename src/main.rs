@@ -12,7 +12,7 @@ use telemetry_batteries::{
 };
 use tracing::Instrument;
 use world_id_proof_verification::api::ownership_api::WebVerificationDeps;
-use world_id_proof_verification::app::{create_app, AppDeps};
+use world_id_proof_verification::app::{create_app, AppDeps, WebDeps};
 use world_id_proof_verification::cfg::config::TREE_DEPTH;
 use world_id_proof_verification::cfg::config::{self, DeploymentType};
 use world_id_proof_verification::clients::gateway::{
@@ -191,23 +191,20 @@ async fn run(cfg: config::Config) -> Result<()> {
         })
         .await?,
     );
-    let (web_challenge_issuer, web_verification) = web_challenge
-        .map(|(issuer, challenge_verifier)| {
-            let verification = WebVerificationDeps {
-                challenge_verifier,
-                replay_store: nonce_store.clone(),
-            };
-            (Some(issuer), Some(verification))
-        })
-        .unwrap_or_default();
+    let web = web_challenge.map(|(challenge_issuer, challenge_verifier)| WebDeps {
+        challenge_issuer,
+        verification: WebVerificationDeps {
+            challenge_verifier,
+            replay_store: nonce_store.clone(),
+        },
+    });
     let deps = AppDeps {
         verifier: Arc::new(SemaphoreVerifier) as DynProofVerifier,
         nonce_store,
         gateway: Arc::new(GatewayService::new(gateway_client)),
         ownership_verifier,
         jwt_keys,
-        web_challenge_issuer,
-        web_verification,
+        web,
     };
 
     let http_addr = cfg.http_addr;

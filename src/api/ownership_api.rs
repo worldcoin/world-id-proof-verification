@@ -1,5 +1,4 @@
 use crate::api::bounded_json::BoundedJson;
-use crate::cfg::config::Config;
 use crate::models::challenge_model::ChallengeType;
 use crate::models::ownership_model::{
     decode_proof, OwnershipProof, OwnershipVerificationMsg, OwnershipVerificationRequest,
@@ -20,6 +19,7 @@ use axum::{
 use chrono::Utc;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Semaphore, TryAcquireError};
 use tracing::{error, info, instrument, warn};
 use world_id_primitives::FieldElement;
@@ -32,7 +32,7 @@ const MAX_PROOF_COMPONENT_BYTES: usize = 640 * 1024;
 
 #[derive(Clone)]
 pub struct OwnershipVerificationState {
-    pub(crate) cfg: Config,
+    pub(crate) verify_timeout: Duration,
     pub(crate) gateway: Arc<GatewayService>,
     pub(crate) verifier: DynOwnershipProofVerifier,
     pub(crate) verification_slots: Arc<Semaphore>,
@@ -280,9 +280,6 @@ pub async fn verify_web_ownership(
         return error.into_response();
     }
 
-    if Utc::now().timestamp() >= challenge.exp {
-        return web_challenge_rejected("web_challenge_redemption", "expired");
-    }
     match web.replay_store.claim(challenge.nonce, challenge.exp).await {
         Ok(WebChallengeClaim::Claimed) => {
             metrics::counter!("web_challenge.redeemed").increment(1);
@@ -336,7 +333,7 @@ fn decode_bounded_proof(encoded: String) -> Result<OwnershipProof, OwnershipProo
 
 async fn verify_proof(
     OwnershipVerificationState {
-        cfg,
+        verify_timeout,
         gateway,
         verifier,
         verification_slots,
@@ -373,14 +370,14 @@ async fn verify_proof(
             metrics::counter!("ownership_proof.verification_saturated").increment(1);
 
             let Ok(acquired) = tokio::time::timeout(
-                cfg.verify_timeout,
+                verify_timeout,
                 Arc::clone(&verification_slots).acquire_owned(),
             )
             .await
             else {
                 error!(
                     stage = "verification_queue", error_kind = "queue_wait_timeout",
-                    timeout = ?cfg.verify_timeout,
+                    timeout = ?verify_timeout,
                     "ownership verification queue wait timed out"
                 );
                 metrics::counter!("ownership_proof.failure", "error" => "queue_wait_timeout")
@@ -417,8 +414,8 @@ async fn verify_proof(
         verifier.verify(&proof, nonce, credential_sub, context, &EmbeddedZkArtifacts)
     });
 
-    let Ok(outcome) = tokio::time::timeout(cfg.verify_timeout, join_handle).await else {
-        error!(stage = "proof_verification", error_kind = "verification_timeout", timeout = ?cfg.verify_timeout, "ownership verification timed out");
+    let Ok(outcome) = tokio::time::timeout(verify_timeout, join_handle).await else {
+        error!(stage = "proof_verification", error_kind = "verification_timeout", timeout = ?verify_timeout, "ownership verification timed out");
         metrics::counter!("ownership_proof.failure", "error" => "verification_timeout")
             .increment(1);
         return Err(OwnershipProofFailure::Unavailable);

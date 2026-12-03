@@ -9,14 +9,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{body::Body, http::Request, response::Response, Router};
+use openssl::{
+    pkey::{PKey, Private},
+    sign::Signer,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use tower::ServiceExt;
 use world_id_primitives::FieldElement;
 use world_id_proof::artifacts::ZkArtifactSource;
 use world_id_proof::ProofError;
 use world_id_proof_verification::{
-    app::AppDeps,
-    cfg::config::Config,
+    api::ownership_api::WebVerificationDeps,
+    app::{create_app, AppDeps, WebDeps},
+    cfg::config::{Config, DeploymentType},
     clients::gateway::{GatewayClient, GatewayError},
     models::{
         challenge_model::{ChallengeId, NonceObject},
@@ -25,9 +30,14 @@ use world_id_proof_verification::{
     services::{
         gateway_service::GatewayService,
         jwt_auth::JwtKeyStore,
-        nonce_store::{DynNonceStore, NonceStore, NonceStoreError, RedisConfig, RedisNonceStore},
+        nonce_store::{
+            DynNonceStore, DynWebChallengeReplayStore, NonceStore, NonceStoreError, RedisConfig,
+            RedisNonceStore,
+        },
         ownership_proof_verifier::{DynOwnershipProofVerifier, OwnershipProofVerifier},
         proof_verifier::{DynProofVerifier, SemaphoreVerifier},
+        web_challenge_issuer::{WebChallengeIssueError, WebChallengeIssuer, WebChallengeSigner},
+        web_challenge_verifier::WebChallengeVerifier,
     },
 };
 
@@ -223,8 +233,7 @@ pub fn deps_with(nonce_store: DynNonceStore, root: RootVerdict, accept_proof: bo
         gateway,
         ownership_verifier,
         jwt_keys: test_jwt_keys(),
-        web_challenge_issuer: None,
-        web_verification: None,
+        web: None,
     }
 }
 
@@ -241,8 +250,7 @@ pub fn deps_with_verifier(
         gateway,
         ownership_verifier,
         jwt_keys: test_jwt_keys(),
-        web_challenge_issuer: None,
-        web_verification: None,
+        web: None,
     }
 }
 
@@ -259,14 +267,61 @@ pub fn deps_with_v1_verifier(
         gateway,
         ownership_verifier: Arc::new(MockOwnershipVerifier::new(true)),
         jwt_keys: test_jwt_keys(),
-        web_challenge_issuer: None,
-        web_verification: None,
+        web: None,
     }
 }
 
 /// Deps for tests that don't touch `/api/v4/verify`: empty store, valid root, accepting.
 pub fn mock_deps() -> AppDeps {
     deps_with(Arc::new(MockNonceStore::empty()), RootVerdict::Valid, true)
+}
+
+pub const TEST_WEB_CHALLENGE_ISSUER: &str = "https://web.test";
+pub const TEST_WEB_CHALLENGE_KEY_ID: &str = "c0897bd7-8842-43cd-9a58-76b0e65d3979";
+
+pub struct TestWebChallengeSigner(pub PKey<Private>);
+
+#[async_trait]
+impl WebChallengeSigner for TestWebChallengeSigner {
+    async fn sign(&self, signing_input: &[u8]) -> Result<[u8; 64], WebChallengeIssueError> {
+        let mut signer = Signer::new_without_digest(&self.0).unwrap();
+        let mut signature = [0; 64];
+        assert_eq!(
+            signer.sign_oneshot(&mut signature, signing_input).unwrap(),
+            signature.len()
+        );
+        Ok(signature)
+    }
+}
+
+pub fn create_web_app(
+    mut cfg: Config,
+    mut deps: AppDeps,
+    signer: impl WebChallengeSigner + 'static,
+    public_key_pem: &[u8],
+    replay_store: DynWebChallengeReplayStore,
+) -> Router {
+    cfg.deployment_type = DeploymentType::Web;
+    let public_key = std::str::from_utf8(public_key_pem).unwrap();
+    deps.web = Some(WebDeps {
+        challenge_issuer: Arc::new(WebChallengeIssuer::new(
+            TEST_WEB_CHALLENGE_ISSUER.to_owned(),
+            TEST_WEB_CHALLENGE_KEY_ID.to_owned(),
+            Arc::new(signer),
+        )),
+        verification: WebVerificationDeps {
+            challenge_verifier: Arc::new(
+                WebChallengeVerifier::new(
+                    TEST_WEB_CHALLENGE_ISSUER,
+                    (TEST_WEB_CHALLENGE_KEY_ID.parse().unwrap(), public_key),
+                    None,
+                )
+                .unwrap(),
+            ),
+            replay_store,
+        },
+    });
+    create_app(cfg, deps)
 }
 
 /// A populated `Config` for tests. Built directly rather than via
