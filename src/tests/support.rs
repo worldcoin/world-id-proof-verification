@@ -223,6 +223,7 @@ pub fn deps_with(nonce_store: DynNonceStore, root: RootVerdict, accept_proof: bo
         gateway,
         ownership_verifier,
         jwt_keys: test_jwt_keys(),
+        web_challenge_issuer: None,
     }
 }
 
@@ -239,6 +240,7 @@ pub fn deps_with_verifier(
         gateway,
         ownership_verifier,
         jwt_keys: test_jwt_keys(),
+        web_challenge_issuer: None,
     }
 }
 
@@ -255,6 +257,7 @@ pub fn deps_with_v1_verifier(
         gateway,
         ownership_verifier: Arc::new(MockOwnershipVerifier::new(true)),
         jwt_keys: test_jwt_keys(),
+        web_challenge_issuer: None,
     }
 }
 
@@ -272,6 +275,9 @@ pub fn test_config() -> Config {
         // Real package identity so version-sensitive tests (e.g. /health) match.
         srv_name: env!("CARGO_PKG_NAME").to_string(),
         srv_version: env!("CARGO_PKG_VERSION").to_string(),
+        deployment_type: Default::default(),
+        web_challenge_issuer: None,
+        web_challenge_signing_key_id: None,
         dd_agent_host: "127.0.0.1".to_string(),
         dd_agent_port: "8126".to_string(),
         dd_statsd_port: "8125".to_string(),

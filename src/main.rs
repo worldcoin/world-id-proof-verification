@@ -2,6 +2,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_sdk_kms::config::retry::RetryConfig;
 use clap::Parser;
 use eyre::{Context, Result};
 use semaphore_rs::protocol::warmup_for_verification;
@@ -11,8 +12,8 @@ use telemetry_batteries::{
 };
 use tracing::Instrument;
 use world_id_proof_verification::app::{create_app, AppDeps};
-use world_id_proof_verification::cfg::config;
 use world_id_proof_verification::cfg::config::TREE_DEPTH;
+use world_id_proof_verification::cfg::config::{self, DeploymentType};
 use world_id_proof_verification::clients::gateway::{
     GatewayClient, GatewayClientConfig, HttpGatewayClient,
 };
@@ -25,6 +26,9 @@ use world_id_proof_verification::services::ownership_proof_verifier::{
     DynOwnershipProofVerifier, WorldIdOwnershipVerifier,
 };
 use world_id_proof_verification::services::proof_verifier::{DynProofVerifier, SemaphoreVerifier};
+use world_id_proof_verification::services::web_challenge_issuer::{
+    KmsWebChallengeSigner, WebChallengeIssuer,
+};
 
 #[cfg(test)]
 mod tests;
@@ -114,6 +118,35 @@ async fn startup_step<T>(
 }
 
 async fn run(cfg: config::Config) -> Result<()> {
+    let web_challenge_issuer = if cfg.deployment_type == DeploymentType::Web {
+        Some(Arc::new(
+            startup_step("web_challenge_signer_init", async {
+                let issuer = cfg
+                    .web_challenge_issuer
+                    .clone()
+                    .ok_or_else(|| eyre::eyre!("WEB_CHALLENGE_ISSUER is required"))?;
+                let key_id = cfg
+                    .web_challenge_signing_key_id
+                    .ok_or_else(|| eyre::eyre!("WEB_CHALLENGE_SIGNING_KEY_ID is required"))?
+                    .to_string();
+                let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                    .retry_config(RetryConfig::disabled())
+                    .load()
+                    .await;
+                eyre::ensure!(
+                    aws.region().is_some(),
+                    "AWS region is required for web challenge signing"
+                );
+                let signer =
+                    KmsWebChallengeSigner::new(aws_sdk_kms::Client::new(&aws), key_id.clone());
+                Ok(WebChallengeIssuer::new(issuer, key_id, Arc::new(signer)))
+            })
+            .await?,
+        ))
+    } else {
+        None
+    };
+
     // Built once before serving; fail fast if a critical dependency is unreachable.
     let nonce_store: DynNonceStore = Arc::new(
         startup_step("redis_connect", async {
@@ -151,6 +184,7 @@ async fn run(cfg: config::Config) -> Result<()> {
         gateway: Arc::new(GatewayService::new(gateway_client)),
         ownership_verifier,
         jwt_keys,
+        web_challenge_issuer,
     };
 
     let http_addr = cfg.http_addr;
