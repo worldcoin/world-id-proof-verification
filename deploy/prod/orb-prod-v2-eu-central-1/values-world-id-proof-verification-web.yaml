@@ -1,5 +1,4 @@
-# Pin the stage-validated web image before enabling the Argo CD application.
-image: null
+image: "ghcr.io/worldcoin/world-id-proof-verification:v1.1.0@sha256:55526c99d9b4632ff7542551e145b083ccaddd321dde585cca2559eeaa6daa77"
 
 replicaCount: 6
 strategy:
