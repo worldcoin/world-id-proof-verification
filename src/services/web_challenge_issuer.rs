@@ -7,6 +7,8 @@ use aws_sdk_kms::primitives::Blob;
 use aws_sdk_kms::types::{MessageType, SigningAlgorithmSpec};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
+use jsonwebtoken::{Algorithm, Header};
+use openssl::ecdsa::EcdsaSig;
 use rand::rngs::OsRng;
 use serde::Serialize;
 use thiserror::Error;
@@ -16,7 +18,10 @@ use tracing::instrument::WithSubscriber;
 
 use crate::models::challenge_model::{ChallengeType, Nonce};
 
-const CHALLENGE_TTL_SECONDS: i64 = 3600;
+pub(super) const CHALLENGE_TTL_SECONDS: i64 = 3600;
+pub(super) const CHALLENGE_ALGORITHM: Algorithm = Algorithm::ES256;
+pub(super) const CHALLENGE_TOKEN_TYPE: &str = "world-id-web-challenge-v1+jwt";
+pub(super) const CHALLENGE_AUDIENCE: &str = "web-face-signup-service";
 const MAX_IN_FLIGHT_SIGNS: usize = 16;
 const SIGNING_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -28,7 +33,7 @@ pub enum WebChallengeIssueError {
     Timeout,
     #[error("KMS Sign failed (HTTP status: {http_status:?})")]
     Kms { http_status: Option<u16> },
-    #[error("KMS Sign response did not contain a 64-byte signature")]
+    #[error("web challenge signer did not return a valid DER-encoded P-256 signature")]
     InvalidSignature,
     #[error("could not encode the web challenge")]
     Encode(#[from] serde_json::Error),
@@ -55,7 +60,8 @@ impl WebChallengeIssueError {
 
 #[async_trait]
 pub trait WebChallengeSigner: Send + Sync {
-    async fn sign(&self, signing_input: &[u8]) -> Result<[u8; 64], WebChallengeIssueError>;
+    /// Returns the DER-encoded ECDSA P-256 signature over the JWS signing input.
+    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError>;
 }
 
 pub struct KmsWebChallengeSigner {
@@ -71,14 +77,14 @@ impl KmsWebChallengeSigner {
 
 #[async_trait]
 impl WebChallengeSigner for KmsWebChallengeSigner {
-    async fn sign(&self, signing_input: &[u8]) -> Result<[u8; 64], WebChallengeIssueError> {
+    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
         let output = self
             .client
             .sign()
             .key_id(&self.key_id)
             .message(Blob::new(signing_input))
             .message_type(MessageType::Raw)
-            .signing_algorithm(SigningAlgorithmSpec::Ed25519Sha512)
+            .signing_algorithm(SigningAlgorithmSpec::EcdsaSha256)
             .send()
             // The SDK can trace the serialized request and signature at TRACE.
             .with_subscriber(tracing::Dispatch::none())
@@ -94,17 +100,31 @@ impl WebChallengeSigner for KmsWebChallengeSigner {
             })?;
 
         output
-            .signature()
-            .and_then(|signature| signature.as_ref().try_into().ok())
+            .signature
+            .map(Blob::into_inner)
             .ok_or(WebChallengeIssueError::InvalidSignature)
     }
 }
 
-#[derive(Serialize)]
-struct ProtectedHeader<'a> {
-    alg: &'static str,
-    kid: &'a str,
-    typ: &'static str,
+fn encode_es256_signature(der: &[u8]) -> Result<[u8; 64], WebChallengeIssueError> {
+    let signature =
+        EcdsaSig::from_der(der).map_err(|_| WebChallengeIssueError::InvalidSignature)?;
+    let (r, s) = (signature.r(), signature.s());
+    if r.is_negative() || s.is_negative() || r.num_bits() == 0 || s.num_bits() == 0 {
+        return Err(WebChallengeIssueError::InvalidSignature);
+    }
+
+    // ES256 compact JWS uses two fixed-width, big-endian integers.
+    let mut encoded = [0; 64];
+    let (encoded_r, encoded_s) = encoded.split_at_mut(32);
+    for (component, bytes) in [(r, encoded_r), (s, encoded_s)] {
+        bytes.copy_from_slice(
+            &component
+                .to_vec_padded(32)
+                .map_err(|_| WebChallengeIssueError::InvalidSignature)?,
+        );
+    }
+    Ok(encoded)
 }
 
 #[derive(Serialize)]
@@ -143,15 +163,15 @@ impl WebChallengeIssuer {
             .try_acquire()
             .map_err(|_| WebChallengeIssueError::Busy)?;
 
-        let header = ProtectedHeader {
-            alg: "Ed25519",
-            kid: &self.key_id,
-            typ: "world-id-web-challenge-v1+jwt",
+        let header = Header {
+            kid: Some(self.key_id.clone()),
+            typ: Some(CHALLENGE_TOKEN_TYPE.to_owned()),
+            ..Header::new(CHALLENGE_ALGORITHM)
         };
         let iat = Utc::now().timestamp();
         let claims = Claims {
             iss: &self.issuer,
-            aud: "web-face-signup-service",
+            aud: CHALLENGE_AUDIENCE,
             challenge_type,
             nonce: Nonce::random(&mut OsRng),
             iat,
@@ -163,7 +183,8 @@ impl WebChallengeIssuer {
         let signing_start = Instant::now();
         let result = timeout(SIGNING_TIMEOUT, self.signer.sign(signing_input.as_bytes()))
             .await
-            .unwrap_or(Err(WebChallengeIssueError::Timeout));
+            .unwrap_or(Err(WebChallengeIssueError::Timeout))
+            .and_then(|der| encode_es256_signature(&der));
         let outcome = result
             .as_ref()
             .map_or_else(WebChallengeIssueError::kind, |_| "success");
@@ -187,6 +208,7 @@ mod tests {
     use std::{future::pending, task::Poll};
 
     use futures_util::poll;
+    use openssl::bn::BigNum;
 
     use super::*;
 
@@ -194,9 +216,33 @@ mod tests {
 
     #[async_trait]
     impl WebChallengeSigner for PendingSigner {
-        async fn sign(&self, _: &[u8]) -> Result<[u8; 64], WebChallengeIssueError> {
+        async fn sign(&self, _: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
             pending().await
         }
+    }
+
+    #[test]
+    fn encodes_es256_signature_with_fixed_width_components() {
+        let mut r = [0; 32];
+        r[0] = 0x80;
+        let signature = EcdsaSig::from_private_components(
+            BigNum::from_slice(&r).unwrap(),
+            BigNum::from_u32(1).unwrap(),
+        )
+        .unwrap();
+        let der = signature.to_der().unwrap();
+        let mut expected = [0; 64];
+        expected[..32].copy_from_slice(&r);
+        expected[63] = 1;
+        assert_eq!(encode_es256_signature(&der).unwrap(), expected);
+    }
+
+    #[test]
+    fn rejects_invalid_der_signature() {
+        assert!(matches!(
+            encode_es256_signature(&[0; 64]),
+            Err(WebChallengeIssueError::InvalidSignature)
+        ));
     }
 
     #[tokio::test]

@@ -7,9 +7,13 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
+use jsonwebtoken::{crypto, Algorithm, DecodingKey};
 use openssl::{
-    pkey::{PKey, Private, Public},
-    sign::{Signer, Verifier},
+    ec::{EcGroup, EcKey},
+    hash::MessageDigest,
+    nid::Nid,
+    pkey::{PKey, Private},
+    sign::Signer,
 };
 use serde_json::{json, Value};
 use world_id_proof_verification::{
@@ -63,14 +67,9 @@ struct TestSigner(PKey<Private>);
 
 #[async_trait]
 impl WebChallengeSigner for TestSigner {
-    async fn sign(&self, signing_input: &[u8]) -> Result<[u8; 64], WebChallengeIssueError> {
-        let mut signer = Signer::new_without_digest(&self.0).unwrap();
-        let mut signature = [0; 64];
-        assert_eq!(
-            signer.sign_oneshot(&mut signature, signing_input).unwrap(),
-            64
-        );
-        Ok(signature)
+    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
+        let mut signer = Signer::new(MessageDigest::sha256(), &self.0).unwrap();
+        Ok(signer.sign_oneshot_to_vec(signing_input).unwrap())
     }
 }
 
@@ -78,7 +77,7 @@ struct FailingSigner;
 
 #[async_trait]
 impl WebChallengeSigner for FailingSigner {
-    async fn sign(&self, _signing_input: &[u8]) -> Result<[u8; 64], WebChallengeIssueError> {
+    async fn sign(&self, _signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
         Err(WebChallengeIssueError::Timeout)
     }
 }
@@ -95,7 +94,7 @@ fn web_app(signer: impl WebChallengeSigner + 'static, store: impl NonceStore + '
     create_app(cfg, deps)
 }
 
-async fn issue_and_verify(app: Router, public_key: &PKey<Public>, challenge_type: &str) -> Nonce {
+async fn issue_and_verify(app: Router, public_key: &DecodingKey, challenge_type: &str) -> Nonce {
     let before = Utc::now().timestamp();
     let response = post_empty(app, &format!("/api/v4/zkp/web-challenge/{challenge_type}")).await;
     let after = Utc::now().timestamp();
@@ -110,17 +109,19 @@ async fn issue_and_verify(app: Router, public_key: &PKey<Public>, challenge_type
 
     let (signing_input, encoded_signature) = token.rsplit_once('.').unwrap();
     let (encoded_header, encoded_claims) = signing_input.split_once('.').unwrap();
-    let signature = URL_SAFE_NO_PAD.decode(encoded_signature).unwrap();
-    let mut verifier = Verifier::new_without_digest(public_key).unwrap();
-    assert!(verifier
-        .verify_oneshot(&signature, signing_input.as_bytes())
-        .unwrap());
+    assert!(crypto::verify(
+        encoded_signature,
+        signing_input.as_bytes(),
+        public_key,
+        Algorithm::ES256,
+    )
+    .unwrap());
 
     let protected: Value =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded_header).unwrap()).unwrap();
     assert_eq!(
         protected,
-        json!({"alg": "Ed25519", "kid": KEY_ID, "typ": TOKEN_TYPE})
+        json!({"alg": "ES256", "kid": KEY_ID, "typ": TOKEN_TYPE})
     );
 
     let claims: Value =
@@ -149,10 +150,9 @@ async fn issue_and_verify(app: Router, public_key: &PKey<Public>, challenge_type
 
 #[tokio::test]
 async fn issues_fresh_signed_challenges_for_each_supported_type_without_app_attestation() {
-    let key = PKey::generate_ed25519().unwrap();
-    let public_key =
-        PKey::public_key_from_raw_bytes(&key.raw_public_key().unwrap(), openssl::pkey::Id::ED25519)
-            .unwrap();
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let public_key = DecodingKey::from_ec_pem(&key.public_key_to_pem().unwrap()).unwrap();
     let app = web_app(TestSigner(key), UnusedNonceStore);
 
     for challenge_type in ["enrollment", "teedi_migration"] {

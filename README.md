@@ -110,12 +110,12 @@ only the CI issuer private key and generates request credentials in memory. See
 
 The separate web deployment sets `DEPLOYMENT_TYPE=web`,
 `WEB_CHALLENGE_ISSUER` to its canonical HTTPS origin, and
-`WEB_CHALLENGE_SIGNING_KEY_ID` to the UUID of its dedicated AWS KMS Ed25519
-key. Set `AWS_REGION` to the key's region and grant the pod identity permission
-to sign with that key.
+`WEB_CHALLENGE_SIGNING_KEY_ID` to the UUID of its dedicated AWS KMS P-256
+(`ECC_NIST_P256`) signing key. Set `AWS_REGION` to the key's region and grant
+the pod identity permission to sign with that key.
 
 An empty `POST /api/v4/zkp/web-challenge/{challenge_type}` returns `201 Created`
-with `{"version":1,"challenge_token":"<compact JWS>"}`. The signed payload
+with `{"version":1,"challenge_token":"<compact ES256 JWS>"}`. The signed payload
 includes the requested `challenge_type` (`enrollment` or `teedi_migration`)
 and a fresh `nonce`. The token expires after one hour. Issuance uses KMS and
 makes zero nonce-store calls.
