@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use axum::http::HeaderValue;
 use clap::{Parser, ValueEnum};
 use reqwest::Url;
 use uuid::Uuid;
@@ -13,12 +14,17 @@ pub enum DeploymentType {
     Web,
 }
 
-fn parse_web_issuer(value: &str) -> Result<String, &'static str> {
+fn parse_https_origin(value: &str) -> Result<String, &'static str> {
     let url = Url::parse(value).map_err(|_| "expected a canonical HTTPS origin")?;
     if url.scheme() != "https" || url.origin().ascii_serialization() != value {
         return Err("expected a canonical HTTPS origin");
     }
     Ok(value.to_string())
+}
+
+fn parse_challenge_origin(value: &str) -> Result<HeaderValue, &'static str> {
+    HeaderValue::try_from(parse_https_origin(value)?)
+        .map_err(|_| "expected a canonical HTTPS origin")
 }
 
 /// A struct representing the configuration options for the proof verification service.
@@ -56,6 +62,7 @@ fn parse_web_issuer(value: &str) -> Result<String, &'static str> {
 ///     srv_version: "1.0.0".to_string(),
 ///     deployment_type: Default::default(),
 ///     web_challenge_issuer: None,
+///     web_challenge_allowed_origin: None,
 ///     web_challenge_signing_key_id: None,
 ///     web_challenge_signing_key_public_key: None,
 ///     web_challenge_signing_key_rotation_id: None,
@@ -107,8 +114,11 @@ pub struct Config {
     #[arg(long, env, value_enum, default_value = "native")]
     pub deployment_type: DeploymentType,
     /// Canonical public HTTPS origin used as the signed web challenge issuer.
-    #[arg(long, env, required_if_eq("deployment_type", "web"), value_parser = parse_web_issuer)]
+    #[arg(long, env, required_if_eq("deployment_type", "web"), value_parser = parse_https_origin)]
     pub web_challenge_issuer: Option<String>,
+    /// Canonical HTTPS browser origin allowed to read web challenge responses.
+    #[arg(long, env, value_parser = parse_challenge_origin)]
+    pub web_challenge_allowed_origin: Option<HeaderValue>,
     /// Immutable KMS key UUID, used both to sign and as the protected JWS kid.
     #[arg(long, env, required_if_eq("deployment_type", "web"))]
     pub web_challenge_signing_key_id: Option<Uuid>,
@@ -286,7 +296,43 @@ mod tests {
             "https://user@web-verifier.example.org",
             "https://web-verifier.example.org?q=1",
         ] {
-            assert!(parse_web_issuer(invalid).is_err());
+            assert!(parse_https_origin(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn web_challenge_allowed_origin_is_optional_and_validated() {
+        let args = [
+            "svc",
+            "--gateway-url",
+            "http://gateway.test",
+            "--jwt-trusted-keys",
+            "{}",
+        ];
+        let args = args.into_iter().chain(["--web-challenge-allowed-origin"]);
+        let origin = "https://signup.example.org";
+        let config = Config::try_parse_from(args.clone().chain([origin])).unwrap();
+        assert_eq!(
+            config.web_challenge_allowed_origin,
+            Some(HeaderValue::from_static(origin))
+        );
+
+        for invalid in [
+            "",
+            "*",
+            "null",
+            "http://signup.example.org",
+            "https://signup.example.org/",
+            "https://signup.example.org:443",
+            "https://Signup.example.org",
+            "https://signup.example.org,https://other.example.org",
+        ] {
+            assert_eq!(
+                Config::try_parse_from(args.clone().chain([invalid]))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::ValueValidation
+            );
         }
     }
 

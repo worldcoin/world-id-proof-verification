@@ -142,6 +142,12 @@ For web enrollment, the browser reads `nonce` from the signed payload,
 generates the ownership proof for `web|enrollment`, and forwards the original
 token as `world_id_challenge_token`.
 
+Set `WEB_CHALLENGE_ALLOWED_ORIGIN` to the browser application's canonical HTTPS origin
+(for example, `https://signup.example.com` without a trailing slash) to enable
+CORS for `POST /api/v4/zkp/web-challenge/{challenge_type}` and its `OPTIONS` preflight.
+The preflight permits the `Content-Type` request header. Leave the setting
+unset to serve the endpoint without CORS. This setting applies only in web mode.
+
 ### Web ownership verification
 
 `POST /api/v4/web/verify` requires an ES256 JWT whose `sub` is configured in the web
