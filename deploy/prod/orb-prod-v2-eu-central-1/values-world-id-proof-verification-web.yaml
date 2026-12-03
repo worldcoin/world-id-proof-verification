@@ -16,6 +16,8 @@ env:
   HTTP_ADDR: "0.0.0.0:8000"
   SRV_ENV: "prod"
   SRV_NAME: "world-id-proof-verification-web"
+  DEPLOYMENT_TYPE: "web"
+  WEB_CHALLENGE_ISSUER: "https://world-id-proof-verification-web.orb.worldcoin.org"
   GATEWAY_URL: "https://gateway.id-infra.world.org"
   GATEWAY_TIMEOUT: "2s"
   VERIFICATION_CONCURRENCY: "5"
@@ -100,8 +102,8 @@ httpRoute:
         - method: POST
           path:
             type: PathPrefix
-            value: /api/v4/zkp/challenge
+            value: /api/v4/zkp/web-challenge
         - method: OPTIONS
           path:
             type: PathPrefix
-            value: /api/v4/zkp/challenge
+            value: /api/v4/zkp/web-challenge
