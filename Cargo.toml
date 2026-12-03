@@ -37,6 +37,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4.31", features = ["serde"] }
 clap = { version = "4.0", features = ["derive", "env"] }
 tracing = "0.1.37"
+tower-http = { version = "0.6", features = ["cors"] }
 telemetry-batteries = { version = "0.3.2" }
 futures-util = "0.3.30"
 eyre = "0.6.12"

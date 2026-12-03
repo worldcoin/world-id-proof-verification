@@ -1,4 +1,4 @@
-use crate::api::challenge_api::{issue_challenge, issue_web_challenge};
+use crate::api::challenge_api::{issue_challenge, issue_web_challenge, issue_web_enrollment};
 use crate::api::generation_api::gen_proof;
 use crate::api::health_api::{health_check, ready_check};
 use crate::api::ownership_api::{
@@ -17,11 +17,13 @@ use crate::services::proof_verifier::DynProofVerifier;
 use crate::services::web_challenge_issuer::WebChallengeIssuer;
 use crate::services::web_challenge_verifier::WebChallengeVerifier;
 use axum::extract::FromRef;
+use axum::http::{header, Method, StatusCode};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use std::sync::Arc;
 use telemetry_batteries::tracing::middleware::TraceLayer;
 use tokio::sync::Semaphore;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Shared dependencies of the verify endpoints, built once in `main`.
 /// Injectable so tests can substitute in-memory fakes.
@@ -162,12 +164,25 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
         app = app
             .route(
                 "/api/v4/zkp/web-challenge/{challenge_type}",
-                post(issue_web_challenge).with_state(web.challenge_issuer),
+                post(issue_web_challenge).with_state(web.challenge_issuer.clone()),
             )
             .route(
                 "/api/v4/web/verify",
                 post(verify_web_ownership).layer(Extension(web.challenge_verifier)),
             );
+        if let Some(origin) = state.cfg.web_enrollment_allowed_origin.clone() {
+            let cors = CorsLayer::new()
+                .allow_origin(AllowOrigin::list([origin]))
+                .allow_methods([Method::POST])
+                .allow_headers([header::CONTENT_TYPE]);
+            app = app.route(
+                "/api/v4/zkp/web-challenge/enrollment",
+                post(issue_web_enrollment)
+                    .options(|| async { StatusCode::NO_CONTENT })
+                    .route_layer(cors)
+                    .with_state(web.challenge_issuer),
+            );
+        }
     } else {
         app = app
             .route("/api/v1/verify", post(verify_proof))

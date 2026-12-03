@@ -340,6 +340,7 @@ pub fn test_config() -> Config {
         srv_version: env!("CARGO_PKG_VERSION").to_string(),
         deployment_type: Default::default(),
         web_challenge_issuer: None,
+        web_enrollment_allowed_origin: None,
         web_challenge_signing_key_id: None,
         web_challenge_signing_key_public_key: None,
         web_challenge_signing_key_rotation_id: None,
