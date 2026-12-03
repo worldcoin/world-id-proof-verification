@@ -19,6 +19,9 @@ jobs:
     runs-on:
       group: arc-public-xlarge-amd64-runner
 
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+
     # Redis backing the nonce store, on the same port the tests default to
     # (6380), so the Redis-backed tests run against a live server on every build.
     services:
