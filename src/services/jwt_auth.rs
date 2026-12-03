@@ -1,4 +1,4 @@
-//! JWT auth for `POST /api/v4/verify`: ES256 bearer tokens verified against
+//! JWT auth for ownership verification: ES256 bearer tokens verified against
 //! per-service public keys configured at startup (no JWKS).
 
 use std::collections::HashMap;

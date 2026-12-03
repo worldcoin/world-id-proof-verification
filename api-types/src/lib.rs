@@ -44,6 +44,13 @@ pub struct ChallengeResponse {
     pub expires_at: DateTime<Utc>,
 }
 
+/// A signed challenge issued on the web deployment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebChallengeResponse {
+    pub version: u8,
+    pub challenge_token: String,
+}
+
 /// Body of `POST /api/v4/verify`.
 ///
 /// The freshness nonce and challenge type are not in this body. Both live in
@@ -52,6 +59,14 @@ pub struct ChallengeResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationRequest {
     pub challenge_id: uuid::Uuid,
+    pub credential_sub: String,
+    pub proof: String,
+}
+
+/// Body of `POST /api/v4/web/verify`. Forward the compact token unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebVerificationRequest {
+    pub challenge_token: String,
     pub credential_sub: String,
     pub proof: String,
 }
@@ -74,6 +89,13 @@ pub enum VerificationMsg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationResult {
     pub msg: VerificationMsg,
+}
+
+/// Successful web ownership verification and challenge redemption.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebVerificationResult {
+    pub msg: VerificationMsg,
+    pub credential_sub: String,
 }
 
 impl IntoResponse for crate::VerificationResult {

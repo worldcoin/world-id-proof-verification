@@ -5,3 +5,5 @@ pub mod nonce_store;
 pub mod ownership_proof_verifier;
 pub mod proof_generator;
 pub mod proof_verifier;
+pub mod web_challenge_issuer;
+pub mod web_challenge_verifier;
