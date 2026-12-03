@@ -10,6 +10,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::{body::Body, http::Request, response::Response, Router};
 use openssl::{
+    ec::{EcGroup, EcKey},
+    hash::MessageDigest,
+    nid::Nid,
     pkey::{PKey, Private},
     sign::Signer,
 };
@@ -19,20 +22,19 @@ use world_id_primitives::FieldElement;
 use world_id_proof::artifacts::ZkArtifactSource;
 use world_id_proof::ProofError;
 use world_id_proof_verification::{
-    api::ownership_api::WebVerificationDeps,
     app::{create_app, AppDeps, WebDeps},
     cfg::config::{Config, DeploymentType},
     clients::gateway::{GatewayClient, GatewayError},
     models::{
-        challenge_model::{ChallengeId, NonceObject},
+        challenge_model::{ChallengeId, Nonce, NonceObject},
         ownership_model::{CredentialSub, OwnershipProof},
     },
     services::{
         gateway_service::GatewayService,
         jwt_auth::JwtKeyStore,
         nonce_store::{
-            DynNonceStore, DynWebChallengeReplayStore, NonceStore, NonceStoreError, RedisConfig,
-            RedisNonceStore,
+            DynNonceStore, NonceStore, NonceStoreError, RedisConfig, RedisNonceStore,
+            WebChallengeClaim,
         },
         ownership_proof_verifier::{DynOwnershipProofVerifier, OwnershipProofVerifier},
         proof_verifier::{DynProofVerifier, SemaphoreVerifier},
@@ -154,6 +156,18 @@ impl NonceStore for MockNonceStore {
             return Err(NonceStoreError::Backend("mock ping failure".into()));
         }
         Ok(())
+    }
+
+    async fn is_web_challenge_claimed(&self, _nonce: Nonce) -> Result<bool, NonceStoreError> {
+        panic!("native mock nonce store called for web challenge replay check")
+    }
+
+    async fn claim_web_challenge(
+        &self,
+        _nonce: Nonce,
+        _expires_at: i64,
+    ) -> Result<WebChallengeClaim, NonceStoreError> {
+        panic!("native mock nonce store called for web challenge claim")
     }
 }
 
@@ -283,14 +297,9 @@ pub struct TestWebChallengeSigner(pub PKey<Private>);
 
 #[async_trait]
 impl WebChallengeSigner for TestWebChallengeSigner {
-    async fn sign(&self, signing_input: &[u8]) -> Result<[u8; 64], WebChallengeIssueError> {
-        let mut signer = Signer::new_without_digest(&self.0).unwrap();
-        let mut signature = [0; 64];
-        assert_eq!(
-            signer.sign_oneshot(&mut signature, signing_input).unwrap(),
-            signature.len()
-        );
-        Ok(signature)
+    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
+        let mut signer = Signer::new(MessageDigest::sha256(), &self.0).unwrap();
+        Ok(signer.sign_oneshot_to_vec(signing_input).unwrap())
     }
 }
 
@@ -299,7 +308,6 @@ pub fn create_web_app(
     mut deps: AppDeps,
     signer: impl WebChallengeSigner + 'static,
     public_key_pem: &[u8],
-    replay_store: DynWebChallengeReplayStore,
 ) -> Router {
     cfg.deployment_type = DeploymentType::Web;
     let public_key = std::str::from_utf8(public_key_pem).unwrap();
@@ -309,17 +317,14 @@ pub fn create_web_app(
             TEST_WEB_CHALLENGE_KEY_ID.to_owned(),
             Arc::new(signer),
         )),
-        verification: WebVerificationDeps {
-            challenge_verifier: Arc::new(
-                WebChallengeVerifier::new(
-                    TEST_WEB_CHALLENGE_ISSUER,
-                    (TEST_WEB_CHALLENGE_KEY_ID.parse().unwrap(), public_key),
-                    None,
-                )
-                .unwrap(),
-            ),
-            replay_store,
-        },
+        challenge_verifier: Arc::new(
+            WebChallengeVerifier::new(
+                TEST_WEB_CHALLENGE_ISSUER,
+                (TEST_WEB_CHALLENGE_KEY_ID.parse().unwrap(), public_key),
+                None,
+            )
+            .unwrap(),
+        ),
     });
     create_app(cfg, deps)
 }
@@ -418,14 +423,14 @@ struct TestKeypair {
     public_pem: String,
 }
 
-fn generate_keypair() -> TestKeypair {
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::nid::Nid;
-    use openssl::pkey::PKey;
-
+pub fn generate_p256_key() -> PKey<Private> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     let ec = EcKey::generate(&group).unwrap();
-    let pkey = PKey::from_ec_key(ec).unwrap();
+    PKey::from_ec_key(ec).unwrap()
+}
+
+fn generate_keypair() -> TestKeypair {
+    let pkey = generate_p256_key();
     TestKeypair {
         private_pem: String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap(),
         public_pem: String::from_utf8(pkey.public_key_to_pem().unwrap()).unwrap(),

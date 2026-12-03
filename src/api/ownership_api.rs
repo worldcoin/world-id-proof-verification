@@ -7,11 +7,9 @@ use crate::models::ownership_model::{
 use crate::observability::RequestLogSpan;
 use crate::services::gateway_service::GatewayService;
 use crate::services::jwt_auth::AuthenticatedService;
-use crate::services::nonce_store::{DynNonceStore, DynWebChallengeReplayStore, WebChallengeClaim};
+use crate::services::nonce_store::{DynNonceStore, WebChallengeClaim};
 use crate::services::ownership_proof_verifier::DynOwnershipProofVerifier;
-use crate::services::web_challenge_verifier::{
-    WebChallengeVerificationError, WebChallengeVerifier,
-};
+use crate::services::web_challenge_verifier::WebChallengeVerifier;
 use api_types::{VerificationMsg, WebVerificationRequest, WebVerificationResult};
 use axum::{
     extract::State, http::StatusCode, response::IntoResponse, response::Response, Extension, Json,
@@ -36,12 +34,6 @@ pub struct OwnershipVerificationState {
     pub(crate) gateway: Arc<GatewayService>,
     pub(crate) verifier: DynOwnershipProofVerifier,
     pub(crate) verification_slots: Arc<Semaphore>,
-}
-
-#[derive(Clone)]
-pub struct WebVerificationDeps {
-    pub challenge_verifier: Arc<WebChallengeVerifier>,
-    pub replay_store: DynWebChallengeReplayStore,
 }
 
 fn verdict(status: StatusCode, msg: OwnershipVerificationMsg) -> Response {
@@ -229,7 +221,8 @@ pub async fn verify_ownership(
 #[instrument(skip_all)]
 pub async fn verify_web_ownership(
     State(verification): State<OwnershipVerificationState>,
-    Extension(web): Extension<WebVerificationDeps>,
+    State(nonce_store): State<DynNonceStore>,
+    Extension(challenge_verifier): Extension<Arc<WebChallengeVerifier>>,
     Extension(request_log): Extension<RequestLogSpan>,
     _auth: AuthenticatedService,
     body: Result<BoundedJson<WebVerificationRequest>, Response>,
@@ -248,20 +241,12 @@ pub async fn verify_web_ownership(
         Ok(subject) if subject.to_string() == credential_sub => subject,
         _ => return malformed_subject(),
     };
-    let challenge = match web
-        .challenge_verifier
-        .verify(&challenge_token, Utc::now().timestamp())
-    {
+    let challenge = match challenge_verifier.verify(&challenge_token, Utc::now().timestamp()) {
         Ok(challenge) => challenge,
-        Err(error @ WebChallengeVerificationError::SignatureVerification(_)) => {
-            error!(stage = "web_challenge_validation", error_kind = error.kind(), %error, "web challenge signature verification failed");
-            metrics::counter!("web_challenge.verification_failure").increment(1);
-            return dependency_unavailable();
-        }
         Err(error) => return web_challenge_rejected("web_challenge_validation", error.kind()),
     };
     request_log.record_challenge_type(ChallengeType::Enrollment);
-    match web.replay_store.is_claimed(challenge.nonce).await {
+    match nonce_store.is_web_challenge_claimed(challenge.nonce).await {
         Ok(false) => {}
         Ok(true) => return web_challenge_rejected("web_challenge_replay_check", "already_claimed"),
         Err(error) => {
@@ -280,7 +265,10 @@ pub async fn verify_web_ownership(
         return error.into_response();
     }
 
-    match web.replay_store.claim(challenge.nonce, challenge.exp).await {
+    match nonce_store
+        .claim_web_challenge(challenge.nonce, challenge.exp)
+        .await
+    {
         Ok(WebChallengeClaim::Claimed) => {
             metrics::counter!("web_challenge.redeemed").increment(1);
             Json(WebVerificationResult {

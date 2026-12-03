@@ -2,7 +2,7 @@ use crate::api::challenge_api::{issue_challenge, issue_web_challenge};
 use crate::api::generation_api::gen_proof;
 use crate::api::health_api::{health_check, ready_check};
 use crate::api::ownership_api::{
-    verify_ownership, verify_web_ownership, OwnershipVerificationState, WebVerificationDeps,
+    verify_ownership, verify_web_ownership, OwnershipVerificationState,
 };
 use crate::api::verification_api::verify_proof;
 use crate::cfg::config::{Config, DeploymentType};
@@ -15,6 +15,7 @@ use crate::services::ownership_proof_verifier::DynOwnershipProofVerifier;
 use crate::services::proof_generator::{DynProofGenerator, SemaphoreProofGenerator};
 use crate::services::proof_verifier::DynProofVerifier;
 use crate::services::web_challenge_issuer::WebChallengeIssuer;
+use crate::services::web_challenge_verifier::WebChallengeVerifier;
 use axum::extract::FromRef;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -37,7 +38,7 @@ pub struct AppDeps {
 #[derive(Clone)]
 pub struct WebDeps {
     pub challenge_issuer: Arc<WebChallengeIssuer>,
-    pub verification: WebVerificationDeps,
+    pub challenge_verifier: Arc<WebChallengeVerifier>,
 }
 
 /// Shared application state cloned into each request by axum. Handlers pull the
@@ -165,7 +166,7 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
             )
             .route(
                 "/api/v4/web/verify",
-                post(verify_web_ownership).layer(Extension(web.verification)),
+                post(verify_web_ownership).layer(Extension(web.challenge_verifier)),
             );
     } else {
         app = app

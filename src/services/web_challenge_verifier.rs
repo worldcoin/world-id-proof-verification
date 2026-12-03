@@ -1,11 +1,8 @@
 use std::collections::HashMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use openssl::{
-    error::ErrorStack,
-    pkey::{Id, PKey, Public},
-    sign::Verifier,
-};
+use jsonwebtoken::{decode, errors::ErrorKind, Algorithm, DecodingKey, Validation};
+use openssl::{nid::Nid, pkey::PKey};
 use serde::Deserialize;
 use thiserror::Error;
 use uuid::Uuid;
@@ -18,7 +15,6 @@ use super::web_challenge_issuer::{
 
 const MAX_TOKEN_BYTES: usize = 4096;
 const MAX_CLOCK_SKEW_SECONDS: i64 = 60;
-const SIGNATURE_BYTES: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum WebChallengeKeyConfigError {
@@ -30,9 +26,9 @@ pub enum WebChallengeKeyConfigError {
     InvalidPublicKey {
         kid: Uuid,
         #[source]
-        source: ErrorStack,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
-    #[error("web challenge key {0} is not an Ed25519 public key")]
+    #[error("web challenge key {0} is not a P-256 public key")]
     InvalidKeyAlgorithm(Uuid),
 }
 
@@ -46,8 +42,6 @@ pub enum WebChallengeVerificationError {
     UnknownKey,
     #[error("invalid web challenge signature")]
     InvalidSignature,
-    #[error("web challenge signature verification failed")]
-    SignatureVerification(#[source] ErrorStack),
     #[error("invalid web challenge claims")]
     InvalidClaims,
     #[error("web challenge has expired")]
@@ -63,7 +57,6 @@ impl WebChallengeVerificationError {
             Self::InvalidHeader => "invalid_header",
             Self::UnknownKey => "unknown_key",
             Self::InvalidSignature => "invalid_signature",
-            Self::SignatureVerification(_) => "signature_verification",
             Self::InvalidClaims => "invalid_claims",
             Self::Expired => "expired",
             Self::IssuedInFuture => "issued_in_future",
@@ -80,7 +73,7 @@ pub struct VerifiedWebChallenge {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProtectedHeader {
-    alg: String,
+    alg: Algorithm,
     kid: Uuid,
     typ: String,
 }
@@ -98,7 +91,8 @@ struct Claims {
 
 pub struct WebChallengeVerifier {
     issuer: String,
-    keys: HashMap<Uuid, PKey<Public>>,
+    keys: HashMap<Uuid, DecodingKey>,
+    validation: Validation,
 }
 
 impl WebChallengeVerifier {
@@ -117,17 +111,35 @@ impl WebChallengeVerifier {
 
         let mut keys = HashMap::with_capacity(2);
         for (kid, pem) in std::iter::once(signing_key).chain(rotation_key) {
-            let key = PKey::public_key_from_pem(pem.as_bytes())
-                .map_err(|source| WebChallengeKeyConfigError::InvalidPublicKey { kid, source })?;
-            if key.id() != Id::ED25519 {
+            let key = PKey::public_key_from_pem(pem.as_bytes()).map_err(|source| {
+                WebChallengeKeyConfigError::InvalidPublicKey {
+                    kid,
+                    source: Box::new(source),
+                }
+            })?;
+            if key.ec_key().ok().and_then(|ec| ec.group().curve_name())
+                != Some(Nid::X9_62_PRIME256V1)
+            {
                 return Err(WebChallengeKeyConfigError::InvalidKeyAlgorithm(kid));
             }
+            let key = DecodingKey::from_ec_pem(pem.as_bytes()).map_err(|source| {
+                WebChallengeKeyConfigError::InvalidPublicKey {
+                    kid,
+                    source: Box::new(source),
+                }
+            })?;
             keys.insert(kid, key);
         }
 
+        let mut validation = Validation::new(CHALLENGE_ALGORITHM);
+        // The challenge validates its typed claims against the caller's clock.
+        validation.required_spec_claims.clear();
+        validation.validate_exp = false;
+        validation.validate_aud = false;
         Ok(Self {
             issuer: issuer.to_owned(),
             keys,
+            validation,
         })
     }
 
@@ -171,25 +183,16 @@ impl WebChallengeVerifier {
         let claims = URL_SAFE_NO_PAD
             .decode(encoded_claims)
             .map_err(|_| Error::MalformedToken)?;
-        let signature = URL_SAFE_NO_PAD
-            .decode(encoded_signature)
-            .map_err(|_| Error::MalformedToken)?;
-        if signature.len() != SIGNATURE_BYTES {
-            return Err(Error::InvalidSignature);
-        }
-        let mut verifier =
-            Verifier::new_without_digest(key).map_err(Error::SignatureVerification)?;
-        if !verifier
-            .verify_oneshot(&signature, signing_input.as_bytes())
-            .map_err(Error::SignatureVerification)?
-        {
-            return Err(Error::InvalidSignature);
-        }
-
         if !claims.trim_ascii_start().starts_with(b"{") {
             return Err(Error::InvalidClaims);
         }
-        let claims: Claims = serde_json::from_slice(&claims).map_err(|_| Error::InvalidClaims)?;
+        let claims = decode::<Claims>(challenge_token, key, &self.validation)
+            .map_err(|error| match error.kind() {
+                ErrorKind::InvalidSignature => Error::InvalidSignature,
+                ErrorKind::Base64(_) | ErrorKind::InvalidToken => Error::MalformedToken,
+                _ => Error::InvalidClaims,
+            })?
+            .claims;
         if claims.iss != self.issuer
             || claims.aud != CHALLENGE_AUDIENCE
             || claims.challenge_type != ChallengeType::Enrollment
@@ -218,7 +221,11 @@ impl WebChallengeVerifier {
 
 #[cfg(test)]
 mod tests {
-    use openssl::{pkey::Private, sign::Signer};
+    use jsonwebtoken::{crypto, EncodingKey};
+    use openssl::{
+        ec::{EcGroup, EcKey},
+        pkey::Private,
+    };
     use serde_json::{json, Value};
 
     use super::*;
@@ -233,7 +240,7 @@ mod tests {
     }
 
     fn header(kid: Uuid) -> Value {
-        json!({"alg": "Ed25519", "kid": kid, "typ": "world-id-web-challenge-v1+jwt"})
+        json!({"alg": "ES256", "kid": kid, "typ": "world-id-web-challenge-v1+jwt"})
     }
 
     fn claims() -> Value {
@@ -253,13 +260,23 @@ mod tests {
             URL_SAFE_NO_PAD.encode(header),
             URL_SAFE_NO_PAD.encode(claims)
         );
-        let mut signer = Signer::new_without_digest(key).unwrap();
-        let signature = signer.sign_oneshot_to_vec(input.as_bytes()).unwrap();
-        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+        let pem = key.private_key_to_pem_pkcs8().unwrap();
+        let signature = crypto::sign(
+            input.as_bytes(),
+            &EncodingKey::from_ec_pem(&pem).unwrap(),
+            Algorithm::ES256,
+        )
+        .unwrap();
+        format!("{input}.{signature}")
+    }
+
+    fn generate_key(curve: Nid) -> PKey<Private> {
+        let group = EcGroup::from_curve_name(curve).unwrap();
+        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
     }
 
     fn setup() -> (WebChallengeVerifier, PKey<Private>) {
-        let key = PKey::generate_ed25519().unwrap();
+        let key = generate_key(Nid::X9_62_PRIME256V1);
         let verifier =
             WebChallengeVerifier::new(ISSUER, (FIRST_KID, &public_pem(&key)), None).unwrap();
         (verifier, key)
@@ -267,8 +284,8 @@ mod tests {
 
     #[test]
     fn verifies_tokens_from_both_keys_during_rotation() {
-        let first = PKey::generate_ed25519().unwrap();
-        let second = PKey::generate_ed25519().unwrap();
+        let first = generate_key(Nid::X9_62_PRIME256V1);
+        let second = generate_key(Nid::X9_62_PRIME256V1);
         let first_pem = public_pem(&first);
         let second_pem = public_pem(&second);
         let first_public = (FIRST_KID, first_pem.as_str());
@@ -297,7 +314,7 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_ids_and_invalid_pems() {
-        let key = PKey::generate_ed25519().unwrap();
+        let key = generate_key(Nid::X9_62_PRIME256V1);
         let pem = public_pem(&key);
         let signing_key = (FIRST_KID, pem.as_str());
         assert!(matches!(
@@ -305,15 +322,19 @@ mod tests {
             Err(WebChallengeKeyConfigError::DuplicateKeyId(FIRST_KID))
         ));
 
-        let wrong_algorithm = PKey::generate_x25519().unwrap();
-        assert!(matches!(
-            WebChallengeVerifier::new(
-                ISSUER,
-                signing_key,
-                Some((SECOND_KID, &public_pem(&wrong_algorithm)))
-            ),
-            Err(WebChallengeKeyConfigError::InvalidKeyAlgorithm(SECOND_KID))
-        ));
+        for wrong_key in [
+            PKey::generate_ed25519().unwrap(),
+            generate_key(Nid::SECP384R1),
+        ] {
+            assert!(matches!(
+                WebChallengeVerifier::new(
+                    ISSUER,
+                    signing_key,
+                    Some((SECOND_KID, &public_pem(&wrong_key)))
+                ),
+                Err(WebChallengeKeyConfigError::InvalidKeyAlgorithm(SECOND_KID))
+            ));
+        }
         assert!(matches!(
             WebChallengeVerifier::new(ISSUER, (FIRST_KID, "invalid PEM"), None),
             Err(WebChallengeKeyConfigError::InvalidPublicKey { kid: FIRST_KID, .. })
@@ -362,6 +383,8 @@ mod tests {
 
         for (field, value) in [
             ("alg", "EdDSA"),
+            ("alg", "Ed25519"),
+            ("alg", "ES384"),
             ("typ", "JWT"),
             ("kid", "not-a-uuid"),
             ("jku", "https://keys.test"),
@@ -376,8 +399,8 @@ mod tests {
         }
 
         let valid_header = header(FIRST_KID).to_string();
-        let duplicate = format!(r#"{{"alg":"Ed25519",{}"#, &valid_header[1..]);
-        let array = json!(["Ed25519", FIRST_KID, "world-id-web-challenge-v1+jwt"]);
+        let duplicate = format!(r#"{{"alg":"ES256",{}"#, &valid_header[1..]);
+        let array = json!(["ES256", FIRST_KID, "world-id-web-challenge-v1+jwt"]);
         for invalid in [duplicate, array.to_string()] {
             let token = sign(&key, &invalid, &claims_json);
             assert_eq!(

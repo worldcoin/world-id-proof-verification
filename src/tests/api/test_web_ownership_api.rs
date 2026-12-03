@@ -8,7 +8,6 @@ use aws_sdk_kms::config::retry::RetryConfig;
 use axum::{http::StatusCode, response::Response, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
-use openssl::pkey::PKey;
 use serde_json::{json, Value};
 use tokio::sync::Barrier;
 use world_id_primitives::FieldElement;
@@ -16,11 +15,11 @@ use world_id_proof::{artifacts::ZkArtifactSource, ProofError, WhirR1CSProof};
 use world_id_proof_verification::{
     app::create_app,
     models::{
-        challenge_model::{ChallengeType, Nonce},
+        challenge_model::{ChallengeId, ChallengeType, Nonce, NonceObject},
         ownership_model::{CredentialSub, OwnershipProof},
     },
     services::{
-        nonce_store::{NonceStoreError, WebChallengeClaim, WebChallengeReplayStore},
+        nonce_store::{NonceStore, NonceStoreError, WebChallengeClaim},
         ownership_proof_verifier::OwnershipProofVerifier,
         web_challenge_issuer::{KmsWebChallengeSigner, WebChallengeIssuer},
         web_challenge_verifier::WebChallengeVerifier,
@@ -28,16 +27,16 @@ use world_id_proof_verification::{
 };
 
 use crate::tests::support::{
-    body_json, create_web_app, deps_with_verifier, encode_proof, mock_deps, post_empty,
-    post_json_authed, post_raw_authed, sign_token, svc_a_current_priv, test_config, valid_bearer,
-    MockNonceStore, RootVerdict, TestWebChallengeSigner,
+    body_json, create_web_app, deps_with_verifier, encode_proof, generate_p256_key, mock_deps,
+    post_empty, post_json_authed, post_raw_authed, sign_token, svc_a_current_priv, test_config,
+    valid_bearer, RootVerdict, TestWebChallengeSigner,
 };
 
 const VERIFY_PATH: &str = "/api/v4/web/verify";
 const WEB_ENROLLMENT_CONTEXT: &[u8] = b"web|enrollment";
 
 #[derive(Default)]
-struct TestReplayStore {
+struct TestWebNonceStore {
     claims: Mutex<Vec<(Nonce, i64)>>,
     claim_attempts: Mutex<Vec<(Nonce, i64)>>,
     expire_at_claim: bool,
@@ -47,8 +46,29 @@ struct TestReplayStore {
 }
 
 #[async_trait]
-impl WebChallengeReplayStore for TestReplayStore {
-    async fn is_claimed(&self, nonce: Nonce) -> Result<bool, NonceStoreError> {
+impl NonceStore for TestWebNonceStore {
+    async fn put(
+        &self,
+        _id: &ChallengeId,
+        _nonce: &NonceObject,
+        _ttl: Duration,
+    ) -> Result<(), NonceStoreError> {
+        panic!("web ownership verification called nonce store put")
+    }
+
+    async fn peek(&self, _id: &ChallengeId) -> Result<Option<NonceObject>, NonceStoreError> {
+        panic!("web ownership verification called nonce store peek")
+    }
+
+    async fn consume(&self, _id: &ChallengeId) -> Result<Option<NonceObject>, NonceStoreError> {
+        panic!("web ownership verification called nonce store consume")
+    }
+
+    async fn ping(&self) -> Result<(), NonceStoreError> {
+        panic!("web ownership verification called nonce store ping")
+    }
+
+    async fn is_web_challenge_claimed(&self, nonce: Nonce) -> Result<bool, NonceStoreError> {
         if self.fail_check {
             return Err(NonceStoreError::Backend("mock replay check failure".into()));
         }
@@ -64,7 +84,7 @@ impl WebChallengeReplayStore for TestReplayStore {
         Ok(claimed)
     }
 
-    async fn claim(
+    async fn claim_web_challenge(
         &self,
         nonce: Nonce,
         expires_at: i64,
@@ -128,19 +148,14 @@ impl OwnershipProofVerifier for BindingVerifier {
     }
 }
 
-fn web_app(root: RootVerdict, replay_store: Arc<TestReplayStore>) -> Router {
-    let key = PKey::generate_ed25519().unwrap();
+fn web_app(root: RootVerdict, nonce_store: Arc<TestWebNonceStore>) -> Router {
+    let key = generate_p256_key();
     let public_key = key.public_key_to_pem().unwrap();
     create_web_app(
         test_config(),
-        deps_with_verifier(
-            Arc::new(MockNonceStore::empty()),
-            root,
-            Arc::new(BindingVerifier),
-        ),
+        deps_with_verifier(nonce_store, root, Arc::new(BindingVerifier)),
         TestWebChallengeSigner(key),
         &public_key,
-        replay_store,
     )
 }
 
@@ -180,7 +195,7 @@ async fn assert_rejected(response: Response) {
 
 #[tokio::test]
 async fn web_verify_requires_a_configured_service_before_parsing_the_body() {
-    let store = Arc::new(TestReplayStore::default());
+    let store = Arc::new(TestWebNonceStore::default());
     let app = web_app(RootVerdict::Valid, store.clone());
 
     let response = post_empty(app.clone(), VERIFY_PATH).await;
@@ -215,7 +230,7 @@ async fn native_deployment_does_not_expose_web_verification() {
 
 #[tokio::test]
 async fn issued_web_enrollment_challenge_binds_the_proof_to_the_nonce_context_and_subject() {
-    let store = Arc::new(TestReplayStore::default());
+    let store = Arc::new(TestWebNonceStore::default());
     let app = web_app(RootVerdict::Valid, store.clone());
     let bearer = valid_bearer();
     let (enrollment_token, enrollment_nonce, enrollment_exp) =
@@ -256,7 +271,7 @@ async fn issued_web_enrollment_challenge_binds_the_proof_to_the_nonce_context_an
 
 #[tokio::test]
 async fn redeemed_challenge_is_rejected_before_decoding_proof() {
-    let store = Arc::new(TestReplayStore::default());
+    let store = Arc::new(TestWebNonceStore::default());
     let app = web_app(RootVerdict::Valid, store.clone());
     let bearer = valid_bearer();
     let (token, nonce, expires_at) = issue(app.clone(), ChallengeType::Enrollment).await;
@@ -272,9 +287,9 @@ async fn redeemed_challenge_is_rejected_before_decoding_proof() {
 
 #[tokio::test]
 async fn concurrent_redemption_accepts_exactly_one_request() {
-    let store = Arc::new(TestReplayStore {
+    let store = Arc::new(TestWebNonceStore {
         check_barrier: Some(Barrier::new(2)),
-        ..TestReplayStore::default()
+        ..TestWebNonceStore::default()
     });
     let app = web_app(RootVerdict::Valid, store.clone());
     let bearer = valid_bearer();
@@ -305,9 +320,9 @@ async fn concurrent_redemption_accepts_exactly_one_request() {
 
 #[tokio::test]
 async fn expired_claim_is_rejected_after_proof_verification() {
-    let store = Arc::new(TestReplayStore {
+    let store = Arc::new(TestWebNonceStore {
         expire_at_claim: true,
-        ..TestReplayStore::default()
+        ..TestWebNonceStore::default()
     });
     let app = web_app(RootVerdict::Valid, store.clone());
     let (token, nonce, expires_at) = issue(app.clone(), ChallengeType::Enrollment).await;
@@ -322,7 +337,7 @@ async fn expired_claim_is_rejected_after_proof_verification() {
 }
 
 #[tokio::test]
-#[ignore = "requires dedicated AWS credentials and a configured Ed25519 KMS key"]
+#[ignore = "requires dedicated AWS credentials and a configured P-256 KMS key"]
 async fn kms_signed_web_challenge_verifies_locally() {
     let issuer = std::env::var("WEB_CHALLENGE_ISSUER")
         .unwrap_or_else(|_| panic!("WEB_CHALLENGE_ISSUER is required"));
@@ -359,7 +374,7 @@ async fn kms_signed_web_challenge_verifies_locally() {
 
 #[tokio::test]
 async fn invalid_roots_and_gateway_outages_do_not_claim_the_challenge() {
-    let store = Arc::new(TestReplayStore::default());
+    let store = Arc::new(TestWebNonceStore::default());
     let bearer = valid_bearer();
     for verdict in [RootVerdict::Invalid, RootVerdict::Error] {
         let app = web_app(verdict, store.clone());
@@ -377,9 +392,9 @@ async fn invalid_roots_and_gateway_outages_do_not_claim_the_challenge() {
 
 #[tokio::test]
 async fn replay_check_outage_returns_service_unavailable_before_decoding_proof() {
-    let store = Arc::new(TestReplayStore {
+    let store = Arc::new(TestWebNonceStore {
         fail_check: true,
-        ..TestReplayStore::default()
+        ..TestWebNonceStore::default()
     });
     let app = web_app(RootVerdict::Valid, store.clone());
     let (token, nonce, _) = issue(app.clone(), ChallengeType::Enrollment).await;
@@ -394,9 +409,9 @@ async fn replay_check_outage_returns_service_unavailable_before_decoding_proof()
 async fn replay_store_outage_returns_service_unavailable() {
     let app = web_app(
         RootVerdict::Valid,
-        Arc::new(TestReplayStore {
+        Arc::new(TestWebNonceStore {
             fail: true,
-            ..TestReplayStore::default()
+            ..TestWebNonceStore::default()
         }),
     );
     let (token, nonce, _) = issue(app.clone(), ChallengeType::Enrollment).await;
@@ -407,7 +422,7 @@ async fn replay_store_outage_returns_service_unavailable() {
 
 #[tokio::test]
 async fn oversized_request_is_rejected_without_claiming_the_challenge() {
-    let store = Arc::new(TestReplayStore::default());
+    let store = Arc::new(TestWebNonceStore::default());
     let app = web_app(RootVerdict::Valid, store.clone());
     let body = vec![b' '; test_config().max_body_bytes.as_u64() as usize + 1];
     let response = post_raw_authed(app, VERIFY_PATH, body, &valid_bearer()).await;

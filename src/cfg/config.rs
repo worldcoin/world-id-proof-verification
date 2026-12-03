@@ -112,7 +112,7 @@ pub struct Config {
     /// Immutable KMS key UUID, used both to sign and as the protected JWS kid.
     #[arg(long, env, required_if_eq("deployment_type", "web"))]
     pub web_challenge_signing_key_id: Option<Uuid>,
-    /// Ed25519 SPKI PEM public key for the active KMS signing key.
+    /// P-256 SPKI PEM public key for the active KMS signing key.
     #[arg(
         long,
         env,
@@ -123,7 +123,7 @@ pub struct Config {
     /// Additional KMS key UUID trusted during web signing key rotation.
     #[arg(long, env, requires = "web_challenge_signing_key_rotation_public_key")]
     pub web_challenge_signing_key_rotation_id: Option<Uuid>,
-    /// Ed25519 SPKI PEM public key for the rotation key ID.
+    /// P-256 SPKI PEM public key for the rotation key ID.
     #[arg(
         long,
         env,

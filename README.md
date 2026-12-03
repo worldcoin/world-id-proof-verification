@@ -164,10 +164,11 @@ evidence or replay. Malformed input returns `400`, oversized input returns
 ### Web signing configuration
 
 Set `WEB_CHALLENGE_ISSUER` to the web deployment's canonical HTTPS origin and
-`WEB_CHALLENGE_SIGNING_KEY_ID` to the UUID of its dedicated AWS KMS Ed25519 key.
-Set `WEB_CHALLENGE_SIGNING_KEY_PUBLIC_KEY` to the corresponding Ed25519 SPKI
-PEM for local challenge verification. Set `AWS_REGION` to the key's region
-and grant the pod identity permission to sign with that key.
+`WEB_CHALLENGE_SIGNING_KEY_ID` to the UUID of its dedicated AWS KMS P-256
+signing key (`ECC_NIST_P256`). Set `WEB_CHALLENGE_SIGNING_KEY_PUBLIC_KEY` to
+the corresponding P-256 SPKI PEM for local challenge verification. Tokens
+use the protected JWS algorithm `ES256`. Set `AWS_REGION` to the key's region
+and grant the pod identity permission to sign with that key using `ECDSA_SHA_256`.
 
 For key rotation, distribute the new key UUID and PEM to all verifiers as
 `WEB_CHALLENGE_SIGNING_KEY_ROTATION_ID` and
