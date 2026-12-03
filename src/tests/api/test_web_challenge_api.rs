@@ -29,6 +29,7 @@ use crate::tests::support::{
 
 const ENROLLMENT_PATH: &str = "/api/v4/zkp/web-challenge/enrollment";
 const MIGRATION_PATH: &str = "/api/v4/zkp/web-challenge/teedi_migration";
+const CHALLENGE_PATHS: [&str; 2] = [ENROLLMENT_PATH, MIGRATION_PATH];
 const SIGNUP_ORIGIN: &str = "https://signup.test";
 const OTHER_ORIGIN: &str = "https://other.test";
 const TOKEN_TYPE: &str = "world-id-web-challenge-v1+jwt";
@@ -100,7 +101,7 @@ fn web_app(
     let mut cfg = test_config();
     // Exercise web routing even when the native proof generator is enabled in config.
     cfg.enable_proof_gen_endpoint = true;
-    cfg.web_enrollment_allowed_origin = allowed_origin;
+    cfg.web_challenge_allowed_origin = allowed_origin;
     create_web_app(
         cfg,
         deps_with(Arc::new(store), RootVerdict::Valid, true),
@@ -237,15 +238,16 @@ async fn web_mode_exposes_only_web_endpoints_and_probes() {
 async fn native_mode_does_not_expose_web_challenge_route() {
     let deps = deps_with(Arc::new(UnusedNonceStore), RootVerdict::Valid, true);
     let mut cfg = test_config();
-    cfg.web_enrollment_allowed_origin = Some(HeaderValue::from_static(SIGNUP_ORIGIN));
+    cfg.web_challenge_allowed_origin = Some(HeaderValue::from_static(SIGNUP_ORIGIN));
     let app = create_app(cfg, deps);
-    for method in [Method::POST, Method::OPTIONS] {
-        let response =
-            browser_request(app.clone(), method, ENROLLMENT_PATH, Some(SIGNUP_ORIGIN)).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(!response
-            .headers()
-            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    for path in CHALLENGE_PATHS {
+        for method in [Method::POST, Method::OPTIONS] {
+            let response = browser_request(app.clone(), method, path, Some(SIGNUP_ORIGIN)).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert!(!response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        }
     }
 }
 
@@ -257,105 +259,102 @@ async fn signer_failure_returns_503_without_token() {
 }
 
 #[tokio::test]
-async fn enrollment_preflight_bypasses_the_signer_and_is_opt_in() {
+async fn challenge_preflight_bypasses_the_signer_and_is_opt_in() {
     let key = generate_p256_key().public_key_to_pem().unwrap();
     let disabled = web_app(UnusedSigner, UnusedNonceStore, key.clone(), None);
-    let response = browser_request(
-        disabled,
-        Method::OPTIONS,
-        ENROLLMENT_PATH,
-        Some(SIGNUP_ORIGIN),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert!(!response
-        .headers()
-        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
-
-    let app = web_app(
+    let enabled = web_app(
         UnusedSigner,
         UnusedNonceStore,
         key,
         Some(HeaderValue::from_static(SIGNUP_ORIGIN)),
     );
-    let response = browser_request(
-        app.clone(),
-        Method::OPTIONS,
-        ENROLLMENT_PATH,
-        Some(SIGNUP_ORIGIN),
-    )
-    .await;
-    assert!(response.status().is_success());
-    let headers = response.headers();
-    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], SIGNUP_ORIGIN);
-    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_METHODS], "POST");
-    assert_eq!(
-        headers[header::ACCESS_CONTROL_ALLOW_HEADERS],
-        "content-type"
-    );
-    assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
-    assert!(body_string(response).await.is_empty());
+    for path in CHALLENGE_PATHS {
+        let response =
+            browser_request(disabled.clone(), Method::OPTIONS, path, Some(SIGNUP_ORIGIN)).await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
 
-    let response = browser_request(app, Method::OPTIONS, ENROLLMENT_PATH, Some(OTHER_ORIGIN)).await;
-    assert!(!response
-        .headers()
-        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        let response =
+            browser_request(enabled.clone(), Method::OPTIONS, path, Some(SIGNUP_ORIGIN)).await;
+        assert!(response.status().is_success(), "{path}");
+        let headers = response.headers();
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], SIGNUP_ORIGIN);
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_METHODS], "POST");
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_ALLOW_HEADERS],
+            "content-type"
+        );
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        assert!(body_string(response).await.is_empty());
+
+        let response =
+            browser_request(enabled.clone(), Method::OPTIONS, path, Some(OTHER_ORIGIN)).await;
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
 }
 
 #[tokio::test]
-async fn enrollment_cors_covers_post_success_and_signing_errors() {
+async fn challenge_cors_covers_post_success_and_signing_errors() {
     let key = generate_p256_key();
     let public_key = key.public_key_to_pem().unwrap();
     let origin = Some(HeaderValue::from_static(SIGNUP_ORIGIN));
-    let app = web_app(
+    let disabled = web_app(
+        TestWebChallengeSigner(key.clone()),
+        UnusedNonceStore,
+        public_key.clone(),
+        None,
+    );
+    let enabled = web_app(
         TestWebChallengeSigner(key),
         UnusedNonceStore,
         public_key.clone(),
         origin.clone(),
     );
-    let response = browser_request(
-        app.clone(),
-        Method::POST,
-        ENROLLMENT_PATH,
-        Some(SIGNUP_ORIGIN),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-    assert_eq!(
-        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-        SIGNUP_ORIGIN
-    );
-    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
-    let body: Value = body_json(response).await;
-    assert_eq!(body["version"], 1);
-    assert!(body["challenge_token"].is_string());
+    let failing = web_app(FailingSigner, UnusedNonceStore, public_key, origin);
 
-    for origin in [None, Some(OTHER_ORIGIN)] {
-        let response = browser_request(app.clone(), Method::POST, ENROLLMENT_PATH, origin).await;
-        assert_eq!(response.status(), StatusCode::CREATED);
-        assert!(!response
-            .headers()
-            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    for path in CHALLENGE_PATHS {
+        let response =
+            browser_request(enabled.clone(), Method::POST, path, Some(SIGNUP_ORIGIN)).await;
+        assert_eq!(response.status(), StatusCode::CREATED, "{path}");
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            SIGNUP_ORIGIN
+        );
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let body: Value = body_json(response).await;
+        assert_eq!(body["version"], 1);
+        assert!(body["challenge_token"].is_string());
+
+        for (app, origin) in [
+            (enabled.clone(), None),
+            (enabled.clone(), Some(OTHER_ORIGIN)),
+            (disabled.clone(), Some(SIGNUP_ORIGIN)),
+        ] {
+            let response = browser_request(app, Method::POST, path, origin).await;
+            assert_eq!(response.status(), StatusCode::CREATED, "{path}");
+            assert!(!response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        }
+
+        let response =
+            browser_request(failing.clone(), Method::POST, path, Some(SIGNUP_ORIGIN)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            SIGNUP_ORIGIN
+        );
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert!(body_string(response).await.is_empty());
     }
-
-    let response = browser_request(
-        web_app(FailingSigner, UnusedNonceStore, public_key, origin),
-        Method::POST,
-        ENROLLMENT_PATH,
-        Some(SIGNUP_ORIGIN),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-        SIGNUP_ORIGIN
-    );
-    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
-    assert!(body_string(response).await.is_empty());
 }
 
 #[tokio::test]
-async fn enrollment_cors_is_scoped_to_post_and_options_on_the_exact_path() {
+async fn challenge_cors_is_scoped_to_post_and_options_on_challenge_routes() {
     let key = generate_p256_key();
     let public_key = key.public_key_to_pem().unwrap();
     let app = web_app(
@@ -366,12 +365,7 @@ async fn enrollment_cors_is_scoped_to_post_and_options_on_the_exact_path() {
     );
     for (method, path, status) in [
         (Method::GET, ENROLLMENT_PATH, StatusCode::METHOD_NOT_ALLOWED),
-        (Method::POST, MIGRATION_PATH, StatusCode::CREATED),
-        (
-            Method::OPTIONS,
-            MIGRATION_PATH,
-            StatusCode::METHOD_NOT_ALLOWED,
-        ),
+        (Method::GET, MIGRATION_PATH, StatusCode::METHOD_NOT_ALLOWED),
         (Method::POST, "/api/v4/web/verify", StatusCode::UNAUTHORIZED),
         (
             Method::OPTIONS,

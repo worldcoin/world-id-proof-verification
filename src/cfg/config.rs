@@ -22,7 +22,7 @@ fn parse_https_origin(value: &str) -> Result<String, &'static str> {
     Ok(value.to_string())
 }
 
-fn parse_enrollment_origin(value: &str) -> Result<HeaderValue, &'static str> {
+fn parse_challenge_origin(value: &str) -> Result<HeaderValue, &'static str> {
     HeaderValue::try_from(parse_https_origin(value)?)
         .map_err(|_| "expected a canonical HTTPS origin")
 }
@@ -62,7 +62,7 @@ fn parse_enrollment_origin(value: &str) -> Result<HeaderValue, &'static str> {
 ///     srv_version: "1.0.0".to_string(),
 ///     deployment_type: Default::default(),
 ///     web_challenge_issuer: None,
-///     web_enrollment_allowed_origin: None,
+///     web_challenge_allowed_origin: None,
 ///     web_challenge_signing_key_id: None,
 ///     web_challenge_signing_key_public_key: None,
 ///     web_challenge_signing_key_rotation_id: None,
@@ -116,9 +116,9 @@ pub struct Config {
     /// Canonical public HTTPS origin used as the signed web challenge issuer.
     #[arg(long, env, required_if_eq("deployment_type", "web"), value_parser = parse_https_origin)]
     pub web_challenge_issuer: Option<String>,
-    /// Canonical HTTPS browser origin allowed to read web enrollment challenge responses.
-    #[arg(long, env, value_parser = parse_enrollment_origin)]
-    pub web_enrollment_allowed_origin: Option<HeaderValue>,
+    /// Canonical HTTPS browser origin allowed to read web challenge responses.
+    #[arg(long, env, value_parser = parse_challenge_origin)]
+    pub web_challenge_allowed_origin: Option<HeaderValue>,
     /// Immutable KMS key UUID, used both to sign and as the protected JWS kid.
     #[arg(long, env, required_if_eq("deployment_type", "web"))]
     pub web_challenge_signing_key_id: Option<Uuid>,
@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn web_enrollment_allowed_origin_is_optional_and_validated() {
+    fn web_challenge_allowed_origin_is_optional_and_validated() {
         let args = [
             "svc",
             "--gateway-url",
@@ -309,11 +309,11 @@ mod tests {
             "--jwt-trusted-keys",
             "{}",
         ];
-        let args = args.into_iter().chain(["--web-enrollment-allowed-origin"]);
+        let args = args.into_iter().chain(["--web-challenge-allowed-origin"]);
         let origin = "https://signup.example.org";
         let config = Config::try_parse_from(args.clone().chain([origin])).unwrap();
         assert_eq!(
-            config.web_enrollment_allowed_origin,
+            config.web_challenge_allowed_origin,
             Some(HeaderValue::from_static(origin))
         );
 

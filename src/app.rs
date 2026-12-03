@@ -1,4 +1,4 @@
-use crate::api::challenge_api::{issue_challenge, issue_web_challenge, issue_web_enrollment};
+use crate::api::challenge_api::{issue_challenge, issue_web_challenge};
 use crate::api::generation_api::gen_proof;
 use crate::api::health_api::{health_check, ready_check};
 use crate::api::ownership_api::{
@@ -161,28 +161,25 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
 
     if web_mode {
         let web = deps.web.expect("web deployment requires web dependencies");
+        let mut challenge = post(issue_web_challenge);
+        if let Some(origin) = state.cfg.web_challenge_allowed_origin.clone() {
+            let cors = CorsLayer::new()
+                .allow_origin(AllowOrigin::list([origin]))
+                .allow_methods([Method::POST])
+                .allow_headers([header::CONTENT_TYPE]);
+            challenge = challenge
+                .options(|| async { StatusCode::NO_CONTENT })
+                .route_layer(cors);
+        }
         app = app
             .route(
                 "/api/v4/zkp/web-challenge/{challenge_type}",
-                post(issue_web_challenge).with_state(web.challenge_issuer.clone()),
+                challenge.with_state(web.challenge_issuer),
             )
             .route(
                 "/api/v4/web/verify",
                 post(verify_web_ownership).layer(Extension(web.challenge_verifier)),
             );
-        if let Some(origin) = state.cfg.web_enrollment_allowed_origin.clone() {
-            let cors = CorsLayer::new()
-                .allow_origin(AllowOrigin::list([origin]))
-                .allow_methods([Method::POST])
-                .allow_headers([header::CONTENT_TYPE]);
-            app = app.route(
-                "/api/v4/zkp/web-challenge/enrollment",
-                post(issue_web_enrollment)
-                    .options(|| async { StatusCode::NO_CONTENT })
-                    .route_layer(cors)
-                    .with_state(web.challenge_issuer),
-            );
-        }
     } else {
         app = app
             .route("/api/v1/verify", post(verify_proof))

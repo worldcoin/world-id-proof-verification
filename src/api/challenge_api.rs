@@ -95,22 +95,6 @@ pub async fn issue_web_challenge(
     Extension(request_log): Extension<RequestLogSpan>,
     Path(challenge_type): Path<ChallengeType>,
 ) -> Response {
-    issue_signed_web_challenge(issuer, request_log, challenge_type).await
-}
-
-#[instrument(skip_all)]
-pub async fn issue_web_enrollment(
-    State(issuer): State<Arc<WebChallengeIssuer>>,
-    Extension(request_log): Extension<RequestLogSpan>,
-) -> Response {
-    issue_signed_web_challenge(issuer, request_log, ChallengeType::Enrollment).await
-}
-
-async fn issue_signed_web_challenge(
-    issuer: Arc<WebChallengeIssuer>,
-    request_log: RequestLogSpan,
-    challenge_type: ChallengeType,
-) -> Response {
     request_log.record_challenge_type(challenge_type);
     let response = match issuer.issue(challenge_type).await {
         Ok(challenge_token) => {
