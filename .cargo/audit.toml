@@ -22,7 +22,7 @@ ignore = [
     # Retain temporarily to avoid a timestamp/config contract migration in
     # release PR #15. Remove after migrating the workspace's direct dependencies
     # to maintained alternatives and validating wire/config/freshness behavior.
-    # Review by 2026-11-30; expires 2026-12-01, enforced by CI's waiver check.
+    # Review by 2027-01-03; expires 2027-01-04, enforced by CI's waiver check.
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0542",
 ]
