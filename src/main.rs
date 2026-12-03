@@ -11,7 +11,7 @@ use telemetry_batteries::{
     TopLevelResultExt,
 };
 use tracing::Instrument;
-use world_id_proof_verification::app::{create_app, AppDeps};
+use world_id_proof_verification::app::{create_app, AppDeps, WebDeps};
 use world_id_proof_verification::cfg::config::TREE_DEPTH;
 use world_id_proof_verification::cfg::config::{self, DeploymentType};
 use world_id_proof_verification::clients::gateway::{
@@ -19,9 +19,7 @@ use world_id_proof_verification::clients::gateway::{
 };
 use world_id_proof_verification::services::gateway_service::GatewayService;
 use world_id_proof_verification::services::jwt_auth::JwtKeyStore;
-use world_id_proof_verification::services::nonce_store::{
-    DynNonceStore, RedisConfig, RedisNonceStore,
-};
+use world_id_proof_verification::services::nonce_store::{RedisConfig, RedisNonceStore};
 use world_id_proof_verification::services::ownership_proof_verifier::{
     DynOwnershipProofVerifier, WorldIdOwnershipVerifier,
 };
@@ -29,6 +27,7 @@ use world_id_proof_verification::services::proof_verifier::{DynProofVerifier, Se
 use world_id_proof_verification::services::web_challenge_issuer::{
     KmsWebChallengeSigner, WebChallengeIssuer,
 };
+use world_id_proof_verification::services::web_challenge_verifier::WebChallengeVerifier;
 
 #[cfg(test)]
 mod tests;
@@ -118,17 +117,28 @@ async fn startup_step<T>(
 }
 
 async fn run(cfg: config::Config) -> Result<()> {
-    let web_challenge_issuer = if cfg.deployment_type == DeploymentType::Web {
-        Some(Arc::new(
-            startup_step("web_challenge_signer_init", async {
+    let web_challenge = if cfg.deployment_type == DeploymentType::Web {
+        Some(
+            startup_step("web_challenge_init", async {
                 let issuer = cfg
                     .web_challenge_issuer
                     .clone()
                     .ok_or_else(|| eyre::eyre!("WEB_CHALLENGE_ISSUER is required"))?;
                 let key_id = cfg
                     .web_challenge_signing_key_id
-                    .ok_or_else(|| eyre::eyre!("WEB_CHALLENGE_SIGNING_KEY_ID is required"))?
-                    .to_string();
+                    .ok_or_else(|| eyre::eyre!("WEB_CHALLENGE_SIGNING_KEY_ID is required"))?;
+                let public_key = cfg
+                    .web_challenge_signing_key_public_key
+                    .as_deref()
+                    .ok_or_else(|| {
+                        eyre::eyre!("WEB_CHALLENGE_SIGNING_KEY_PUBLIC_KEY is required")
+                    })?;
+                let rotation_key = cfg
+                    .web_challenge_signing_key_rotation_id
+                    .zip(cfg.web_challenge_signing_key_rotation_public_key.as_deref());
+                let verifier =
+                    WebChallengeVerifier::new(&issuer, (key_id, public_key), rotation_key)
+                        .wrap_err("failed to load web challenge trust")?;
                 let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
                     .retry_config(RetryConfig::disabled())
                     .load()
@@ -137,18 +147,20 @@ async fn run(cfg: config::Config) -> Result<()> {
                     aws.region().is_some(),
                     "AWS region is required for web challenge signing"
                 );
+                let key_id = key_id.to_string();
                 let signer =
                     KmsWebChallengeSigner::new(aws_sdk_kms::Client::new(&aws), key_id.clone());
-                Ok(WebChallengeIssuer::new(issuer, key_id, Arc::new(signer)))
+                let issuer = WebChallengeIssuer::new(issuer, key_id, Arc::new(signer));
+                Ok((Arc::new(issuer), Arc::new(verifier)))
             })
             .await?,
-        ))
+        )
     } else {
         None
     };
 
     // Built once before serving; fail fast if a critical dependency is unreachable.
-    let nonce_store: DynNonceStore = Arc::new(
+    let nonce_store = Arc::new(
         startup_step("redis_connect", async {
             RedisNonceStore::connect(&RedisConfig {
                 url: cfg.redis_url.clone(),
@@ -184,7 +196,10 @@ async fn run(cfg: config::Config) -> Result<()> {
         gateway: Arc::new(GatewayService::new(gateway_client)),
         ownership_verifier,
         jwt_keys,
-        web_challenge_issuer,
+        web: web_challenge.map(|(challenge_issuer, challenge_verifier)| WebDeps {
+            challenge_issuer,
+            challenge_verifier,
+        }),
     };
 
     let http_addr = cfg.http_addr;

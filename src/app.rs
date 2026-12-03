@@ -1,7 +1,9 @@
 use crate::api::challenge_api::{issue_challenge, issue_web_challenge};
 use crate::api::generation_api::gen_proof;
 use crate::api::health_api::{health_check, ready_check};
-use crate::api::ownership_api::{verify_ownership, OwnershipVerificationState};
+use crate::api::ownership_api::{
+    verify_ownership, verify_web_ownership, OwnershipVerificationState,
+};
 use crate::api::verification_api::verify_proof;
 use crate::cfg::config::{Config, DeploymentType};
 use crate::observability::{log_request, request_span};
@@ -13,6 +15,7 @@ use crate::services::ownership_proof_verifier::DynOwnershipProofVerifier;
 use crate::services::proof_generator::{DynProofGenerator, SemaphoreProofGenerator};
 use crate::services::proof_verifier::DynProofVerifier;
 use crate::services::web_challenge_issuer::WebChallengeIssuer;
+use crate::services::web_challenge_verifier::WebChallengeVerifier;
 use axum::extract::FromRef;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -29,7 +32,13 @@ pub struct AppDeps {
     pub gateway: Arc<GatewayService>,
     pub ownership_verifier: DynOwnershipProofVerifier,
     pub jwt_keys: Arc<JwtKeyStore>,
-    pub web_challenge_issuer: Option<Arc<WebChallengeIssuer>>,
+    pub web: Option<WebDeps>,
+}
+
+#[derive(Clone)]
+pub struct WebDeps {
+    pub challenge_issuer: Arc<WebChallengeIssuer>,
+    pub challenge_verifier: Arc<WebChallengeVerifier>,
 }
 
 /// Shared application state cloned into each request by axum. Handlers pull the
@@ -98,8 +107,7 @@ impl FromRef<AppState> for Arc<JwtKeyStore> {
 impl FromRef<AppState> for OwnershipVerificationState {
     fn from_ref(state: &AppState) -> Self {
         Self {
-            cfg: state.cfg.clone(),
-            nonce_store: state.nonce_store.clone(),
+            verify_timeout: state.cfg.verify_timeout,
             gateway: state.gateway.clone(),
             verifier: state.ownership_verifier.clone(),
             verification_slots: state.verification_slots.clone(),
@@ -107,16 +115,26 @@ impl FromRef<AppState> for OwnershipVerificationState {
     }
 }
 
-/// Builds the axum `Router` for the proof verification service.
+/// Builds the axum `Router` for the configured deployment mode.
+///
+/// Native endpoints
 ///
 /// * `POST /api/v1/verify` — verify a Semaphore inclusion proof against a challenge.
 /// * `POST /api/v4/verify` — verify a 4.x ownership proof against a single-use
 ///   challenge. Requires a valid `Authorization: Bearer` ES256 JWT.
 /// * `POST /api/v4/zkp/challenge/{challenge_type}` — issue a single-use native challenge.
-/// * `POST /api/v4/zkp/web-challenge/{challenge_type}` — issue a signed challenge in web mode.
+/// * `POST /api/v1/gen` — optional, registered only when `enable_proof_gen_endpoint`.
+///
+/// Web endpoints
+///
+/// * `POST /api/v4/web/verify` — web ownership proof verification
+///   and signed challenge redemption.
+/// * `POST /api/v4/zkp/web-challenge/{challenge_type}` — issue a signed challenge.
+///
+/// Both modes serve the probes.
+///
 /// * `GET /health` — liveness (service name and version).
 /// * `GET /ready` — readiness (nonce-store Redis `PING`).
-/// * `POST /api/v1/gen` — optional, registered only when `enable_proof_gen_endpoint`.
 ///
 /// The `TraceLayer` provides the per-request span and extracts Datadog trace
 /// context from request headers. The inner logging middleware covers all
@@ -137,29 +155,33 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
         jwt_keys: deps.jwt_keys,
     };
 
-    let mut app = Router::new()
-        .route("/api/v1/verify", post(verify_proof))
-        .route("/api/v4/verify", post(verify_ownership))
-        .route(
-            "/api/v4/zkp/challenge/{challenge_type}",
-            post(issue_challenge),
-        );
+    let mut app = Router::new();
 
     if web_mode {
-        app = app.route(
-            "/api/v4/zkp/web-challenge/{challenge_type}",
-            post(issue_web_challenge).with_state(
-                deps.web_challenge_issuer
-                    .expect("web deployment requires a web challenge issuer"),
-            ),
-        );
-    }
-
-    if enable_proof_gen_endpoint {
-        let generator: DynProofGenerator = Arc::new(SemaphoreProofGenerator);
+        let web = deps.web.expect("web deployment requires web dependencies");
         app = app
-            .route("/api/v1/gen", post(gen_proof))
-            .layer(Extension(generator));
+            .route(
+                "/api/v4/zkp/web-challenge/{challenge_type}",
+                post(issue_web_challenge).with_state(web.challenge_issuer),
+            )
+            .route(
+                "/api/v4/web/verify",
+                post(verify_web_ownership).layer(Extension(web.challenge_verifier)),
+            );
+    } else {
+        app = app
+            .route("/api/v1/verify", post(verify_proof))
+            .route("/api/v4/verify", post(verify_ownership))
+            .route(
+                "/api/v4/zkp/challenge/{challenge_type}",
+                post(issue_challenge),
+            );
+        if enable_proof_gen_endpoint {
+            let generator: DynProofGenerator = Arc::new(SemaphoreProofGenerator);
+            app = app
+                .route("/api/v1/gen", post(gen_proof))
+                .layer(Extension(generator));
+        }
     }
 
     app.route("/health", get(health_check))

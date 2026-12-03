@@ -9,25 +9,37 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{body::Body, http::Request, response::Response, Router};
+use openssl::{
+    ec::{EcGroup, EcKey},
+    hash::MessageDigest,
+    nid::Nid,
+    pkey::{PKey, Private},
+    sign::Signer,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use tower::ServiceExt;
 use world_id_primitives::FieldElement;
 use world_id_proof::artifacts::ZkArtifactSource;
 use world_id_proof::ProofError;
 use world_id_proof_verification::{
-    app::AppDeps,
-    cfg::config::Config,
+    app::{create_app, AppDeps, WebDeps},
+    cfg::config::{Config, DeploymentType},
     clients::gateway::{GatewayClient, GatewayError},
     models::{
-        challenge_model::{ChallengeId, NonceObject},
+        challenge_model::{ChallengeId, Nonce, NonceObject},
         ownership_model::{CredentialSub, OwnershipProof},
     },
     services::{
         gateway_service::GatewayService,
         jwt_auth::JwtKeyStore,
-        nonce_store::{DynNonceStore, NonceStore, NonceStoreError, RedisConfig, RedisNonceStore},
+        nonce_store::{
+            DynNonceStore, NonceStore, NonceStoreError, RedisConfig, RedisNonceStore,
+            WebChallengeClaim,
+        },
         ownership_proof_verifier::{DynOwnershipProofVerifier, OwnershipProofVerifier},
         proof_verifier::{DynProofVerifier, SemaphoreVerifier},
+        web_challenge_issuer::{WebChallengeIssueError, WebChallengeIssuer, WebChallengeSigner},
+        web_challenge_verifier::WebChallengeVerifier,
     },
 };
 
@@ -145,6 +157,18 @@ impl NonceStore for MockNonceStore {
         }
         Ok(())
     }
+
+    async fn is_web_challenge_claimed(&self, _nonce: Nonce) -> Result<bool, NonceStoreError> {
+        panic!("native mock nonce store called for web challenge replay check")
+    }
+
+    async fn claim_web_challenge(
+        &self,
+        _nonce: Nonce,
+        _expires_at: i64,
+    ) -> Result<WebChallengeClaim, NonceStoreError> {
+        panic!("native mock nonce store called for web challenge claim")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -223,7 +247,7 @@ pub fn deps_with(nonce_store: DynNonceStore, root: RootVerdict, accept_proof: bo
         gateway,
         ownership_verifier,
         jwt_keys: test_jwt_keys(),
-        web_challenge_issuer: None,
+        web: None,
     }
 }
 
@@ -240,7 +264,7 @@ pub fn deps_with_verifier(
         gateway,
         ownership_verifier,
         jwt_keys: test_jwt_keys(),
-        web_challenge_issuer: None,
+        web: None,
     }
 }
 
@@ -257,13 +281,52 @@ pub fn deps_with_v1_verifier(
         gateway,
         ownership_verifier: Arc::new(MockOwnershipVerifier::new(true)),
         jwt_keys: test_jwt_keys(),
-        web_challenge_issuer: None,
+        web: None,
     }
 }
 
 /// Deps for tests that don't touch `/api/v4/verify`: empty store, valid root, accepting.
 pub fn mock_deps() -> AppDeps {
     deps_with(Arc::new(MockNonceStore::empty()), RootVerdict::Valid, true)
+}
+
+pub const TEST_WEB_CHALLENGE_ISSUER: &str = "https://web.test";
+pub const TEST_WEB_CHALLENGE_KEY_ID: &str = "c0897bd7-8842-43cd-9a58-76b0e65d3979";
+
+pub struct TestWebChallengeSigner(pub PKey<Private>);
+
+#[async_trait]
+impl WebChallengeSigner for TestWebChallengeSigner {
+    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
+        let mut signer = Signer::new(MessageDigest::sha256(), &self.0).unwrap();
+        Ok(signer.sign_oneshot_to_vec(signing_input).unwrap())
+    }
+}
+
+pub fn create_web_app(
+    mut cfg: Config,
+    mut deps: AppDeps,
+    signer: impl WebChallengeSigner + 'static,
+    public_key_pem: &[u8],
+) -> Router {
+    cfg.deployment_type = DeploymentType::Web;
+    let public_key = std::str::from_utf8(public_key_pem).unwrap();
+    deps.web = Some(WebDeps {
+        challenge_issuer: Arc::new(WebChallengeIssuer::new(
+            TEST_WEB_CHALLENGE_ISSUER.to_owned(),
+            TEST_WEB_CHALLENGE_KEY_ID.to_owned(),
+            Arc::new(signer),
+        )),
+        challenge_verifier: Arc::new(
+            WebChallengeVerifier::new(
+                TEST_WEB_CHALLENGE_ISSUER,
+                (TEST_WEB_CHALLENGE_KEY_ID.parse().unwrap(), public_key),
+                None,
+            )
+            .unwrap(),
+        ),
+    });
+    create_app(cfg, deps)
 }
 
 /// A populated `Config` for tests. Built directly rather than via
@@ -278,6 +341,9 @@ pub fn test_config() -> Config {
         deployment_type: Default::default(),
         web_challenge_issuer: None,
         web_challenge_signing_key_id: None,
+        web_challenge_signing_key_public_key: None,
+        web_challenge_signing_key_rotation_id: None,
+        web_challenge_signing_key_rotation_public_key: None,
         dd_agent_host: "127.0.0.1".to_string(),
         dd_agent_port: "8126".to_string(),
         dd_statsd_port: "8125".to_string(),
@@ -357,14 +423,14 @@ struct TestKeypair {
     public_pem: String,
 }
 
-fn generate_keypair() -> TestKeypair {
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::nid::Nid;
-    use openssl::pkey::PKey;
-
+pub fn generate_p256_key() -> PKey<Private> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     let ec = EcKey::generate(&group).unwrap();
-    let pkey = PKey::from_ec_key(ec).unwrap();
+    PKey::from_ec_key(ec).unwrap()
+}
+
+fn generate_keypair() -> TestKeypair {
+    let pkey = generate_p256_key();
     TestKeypair {
         private_pem: String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap(),
         public_pem: String::from_utf8(pkey.public_key_to_pem().unwrap()).unwrap(),

@@ -8,31 +8,23 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use jsonwebtoken::{crypto, Algorithm, DecodingKey};
-use openssl::{
-    ec::{EcGroup, EcKey},
-    hash::MessageDigest,
-    nid::Nid,
-    pkey::{PKey, Private},
-    sign::Signer,
-};
 use serde_json::{json, Value};
 use world_id_proof_verification::{
     app::create_app,
-    cfg::config::DeploymentType,
     models::challenge_model::{ChallengeId, Nonce, NonceObject},
     services::{
-        nonce_store::{NonceStore, NonceStoreError},
-        web_challenge_issuer::{WebChallengeIssueError, WebChallengeIssuer, WebChallengeSigner},
+        nonce_store::{NonceStore, NonceStoreError, WebChallengeClaim},
+        web_challenge_issuer::{WebChallengeIssueError, WebChallengeSigner},
     },
 };
 
 use crate::tests::support::{
-    body_json, body_string, deps_with, post_empty, test_config, MockNonceStore, RootVerdict,
+    body_json, body_string, create_web_app, deps_with, generate_p256_key, get, post_empty,
+    test_config, MockNonceStore, RootVerdict, TestWebChallengeSigner, TEST_WEB_CHALLENGE_ISSUER,
+    TEST_WEB_CHALLENGE_KEY_ID,
 };
 
 const ENROLLMENT_PATH: &str = "/api/v4/zkp/web-challenge/enrollment";
-const ISSUER: &str = "https://web.test";
-const KEY_ID: &str = "c0897bd7-8842-43cd-9a58-76b0e65d3979";
 const TOKEN_TYPE: &str = "world-id-web-challenge-v1+jwt";
 const AUDIENCE: &str = "web-face-signup-service";
 const LIFETIME_SECONDS: i64 = 3600;
@@ -61,15 +53,17 @@ impl NonceStore for UnusedNonceStore {
     async fn ping(&self) -> Result<(), NonceStoreError> {
         panic!("web challenge issuance called nonce store ping")
     }
-}
 
-struct TestSigner(PKey<Private>);
+    async fn is_web_challenge_claimed(&self, _nonce: Nonce) -> Result<bool, NonceStoreError> {
+        panic!("web challenge issuance called replay store check")
+    }
 
-#[async_trait]
-impl WebChallengeSigner for TestSigner {
-    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
-        let mut signer = Signer::new(MessageDigest::sha256(), &self.0).unwrap();
-        Ok(signer.sign_oneshot_to_vec(signing_input).unwrap())
+    async fn claim_web_challenge(
+        &self,
+        _nonce: Nonce,
+        _expires_at: i64,
+    ) -> Result<WebChallengeClaim, NonceStoreError> {
+        panic!("web challenge issuance called replay store claim")
     }
 }
 
@@ -82,16 +76,25 @@ impl WebChallengeSigner for FailingSigner {
     }
 }
 
-fn web_app(signer: impl WebChallengeSigner + 'static, store: impl NonceStore + 'static) -> Router {
+fn web_app(
+    signer: impl WebChallengeSigner + 'static,
+    store: impl NonceStore + 'static,
+    public_key_pem: Vec<u8>,
+) -> Router {
     let mut cfg = test_config();
-    cfg.deployment_type = DeploymentType::Web;
-    let mut deps = deps_with(Arc::new(store), RootVerdict::Valid, true);
-    deps.web_challenge_issuer = Some(Arc::new(WebChallengeIssuer::new(
-        ISSUER.to_owned(),
-        KEY_ID.to_owned(),
-        Arc::new(signer),
-    )));
-    create_app(cfg, deps)
+    // Exercise web routing even when the native proof generator is enabled in config.
+    cfg.enable_proof_gen_endpoint = true;
+    create_web_app(
+        cfg,
+        deps_with(Arc::new(store), RootVerdict::Valid, true),
+        signer,
+        &public_key_pem,
+    )
+}
+
+fn failing_web_app(store: impl NonceStore + 'static) -> Router {
+    let key = generate_p256_key();
+    web_app(FailingSigner, store, key.public_key_to_pem().unwrap())
 }
 
 async fn issue_and_verify(app: Router, public_key: &DecodingKey, challenge_type: &str) -> Nonce {
@@ -121,7 +124,7 @@ async fn issue_and_verify(app: Router, public_key: &DecodingKey, challenge_type:
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded_header).unwrap()).unwrap();
     assert_eq!(
         protected,
-        json!({"alg": "ES256", "kid": KEY_ID, "typ": TOKEN_TYPE})
+        json!({"alg": "ES256", "kid": TEST_WEB_CHALLENGE_KEY_ID, "typ": TOKEN_TYPE})
     );
 
     let claims: Value =
@@ -137,7 +140,7 @@ async fn issue_and_verify(app: Router, public_key: &DecodingKey, challenge_type:
     assert_eq!(
         claims,
         json!({
-            "iss": ISSUER,
+            "iss": TEST_WEB_CHALLENGE_ISSUER,
             "aud": AUDIENCE,
             "challenge_type": challenge_type,
             "iat": issued_at,
@@ -150,10 +153,14 @@ async fn issue_and_verify(app: Router, public_key: &DecodingKey, challenge_type:
 
 #[tokio::test]
 async fn issues_fresh_signed_challenges_for_each_supported_type_without_app_attestation() {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-    let public_key = DecodingKey::from_ec_pem(&key.public_key_to_pem().unwrap()).unwrap();
-    let app = web_app(TestSigner(key), UnusedNonceStore);
+    let key = generate_p256_key();
+    let public_key_pem = key.public_key_to_pem().unwrap();
+    let public_key = DecodingKey::from_ec_pem(&public_key_pem).unwrap();
+    let app = web_app(
+        TestWebChallengeSigner(key),
+        UnusedNonceStore,
+        public_key_pem,
+    );
 
     for challenge_type in ["enrollment", "teedi_migration"] {
         let first = issue_and_verify(app.clone(), &public_key, challenge_type).await;
@@ -163,22 +170,29 @@ async fn issues_fresh_signed_challenges_for_each_supported_type_without_app_atte
 }
 
 #[tokio::test]
-async fn web_mode_rejects_unknown_challenge_types_and_preserves_verify_auth() {
-    let app = web_app(FailingSigner, UnusedNonceStore);
-    let response = post_empty(app.clone(), "/api/v4/zkp/web-challenge/not_a_real_type").await;
+async fn web_mode_rejects_unknown_challenge_types() {
+    let app = failing_web_app(UnusedNonceStore);
+    let response = post_empty(app, "/api/v4/zkp/web-challenge/not_a_real_type").await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    let response = post_empty(app, "/api/v4/verify").await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
-async fn web_mode_keeps_native_challenge_response_at_original_path() {
-    let app = web_app(FailingSigner, MockNonceStore::empty());
-    let response = post_empty(app, "/api/v4/zkp/challenge/enrollment").await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let challenge: api_types::ChallengeResponse = body_json(response).await;
-    assert!(challenge.nonce.parse::<Nonce>().is_ok());
+async fn web_mode_exposes_only_web_endpoints_and_probes() {
+    let app = failing_web_app(MockNonceStore::empty());
+    for path in [
+        "/api/v1/verify",
+        "/api/v4/verify",
+        "/api/v4/zkp/challenge/enrollment",
+        "/api/v1/gen",
+    ] {
+        let response = post_empty(app.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+
+    for path in ["/health", "/ready"] {
+        let response = get(app.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -191,7 +205,7 @@ async fn native_mode_does_not_expose_web_challenge_route() {
 
 #[tokio::test]
 async fn signer_failure_returns_503_without_token() {
-    let response = post_empty(web_app(FailingSigner, UnusedNonceStore), ENROLLMENT_PATH).await;
+    let response = post_empty(failing_web_app(UnusedNonceStore), ENROLLMENT_PATH).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(body_string(response).await.is_empty());
 }

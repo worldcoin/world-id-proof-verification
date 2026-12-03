@@ -12,9 +12,20 @@ use redis::{AsyncCommands, ExistenceCheck, SetExpiry, SetOptions};
 use thiserror::Error;
 use tracing::instrument;
 
-use crate::models::challenge_model::{ChallengeId, NonceObject};
+use crate::models::challenge_model::{ChallengeId, Nonce, NonceObject};
 
 const KEY_PREFIX: &str = "nonce:";
+const WEB_REPLAY_KEY_PREFIX: &str = "web-challenge-replay:";
+const CLAIM_WEB_CHALLENGE: &str = r#"
+    local now = redis.call('TIME')
+    if tonumber(ARGV[1]) <= tonumber(now[1]) then
+        return 2
+    end
+    if redis.call('SET', KEYS[1], '1', 'NX', 'EXAT', ARGV[1]) then
+        return 1
+    end
+    return 0
+"#;
 
 /// Failure of a [`NonceStore`] operation. Callers treat every variant as
 /// failure: issuance returns 503, consumption rejects.
@@ -61,9 +72,29 @@ pub trait NonceStore: Send + Sync {
 
     /// Liveness probe for the backend (a Redis `PING`), for readiness checks.
     async fn ping(&self) -> Result<(), NonceStoreError>;
+
+    /// Checks for a prior web challenge claim before proof verification.
+    async fn is_web_challenge_claimed(&self, nonce: Nonce) -> Result<bool, NonceStoreError>;
+
+    /// Atomically claims a verified web challenge and arbitrates concurrent callers.
+    /// `expires_at` is the exclusive expiration time in Unix seconds.
+    /// The store checks expiry at claim time using its own clock and returns
+    /// `Expired` without creating a claim if the challenge has expired.
+    async fn claim_web_challenge(
+        &self,
+        nonce: Nonce,
+        expires_at: i64,
+    ) -> Result<WebChallengeClaim, NonceStoreError>;
 }
 
 pub type DynNonceStore = Arc<dyn NonceStore>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WebChallengeClaim {
+    Claimed,
+    AlreadyClaimed,
+    Expired,
+}
 
 /// `url` carries scheme, host, optional AUTH and optional TLS:
 /// `redis://host`, `redis://:password@host`, or `rediss://host`.
@@ -91,6 +122,10 @@ impl RedisNonceStore {
 
     fn key(challenge_id: &ChallengeId) -> String {
         format!("{KEY_PREFIX}{challenge_id}")
+    }
+
+    fn web_replay_key(nonce: Nonce) -> String {
+        format!("{WEB_REPLAY_KEY_PREFIX}{nonce}")
     }
 
     fn decode(raw: Option<String>) -> Result<Option<NonceObject>, NonceStoreError> {
@@ -149,13 +184,51 @@ impl NonceStore for RedisNonceStore {
         let _: String = redis::cmd("PING").query_async(&mut conn).await?;
         Ok(())
     }
+
+    #[instrument(skip_all)]
+    async fn is_web_challenge_claimed(&self, nonce: Nonce) -> Result<bool, NonceStoreError> {
+        let mut conn = self.conn.clone();
+        conn.exists(Self::web_replay_key(nonce)).await.map_err(|e| {
+            NonceStoreError::Backend(format!("web challenge replay check: {:?}", e.kind()))
+        })
+    }
+
+    #[instrument(skip_all)]
+    async fn claim_web_challenge(
+        &self,
+        nonce: Nonce,
+        expires_at: i64,
+    ) -> Result<WebChallengeClaim, NonceStoreError> {
+        // Check expiry and write atomically using Redis time. After a lost
+        // response the claim may already exist, so return the error directly.
+        let mut conn = self.conn.clone();
+        let result: i64 = redis::cmd("EVAL")
+            .arg(CLAIM_WEB_CHALLENGE)
+            .arg(1)
+            .arg(Self::web_replay_key(nonce))
+            .arg(expires_at)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| {
+                NonceStoreError::Backend(format!("web challenge claim: {:?}", e.kind()))
+            })?;
+        match result {
+            1 => Ok(WebChallengeClaim::Claimed),
+            0 => Ok(WebChallengeClaim::AlreadyClaimed),
+            2 => Ok(WebChallengeClaim::Expired),
+            _ => Err(NonceStoreError::Backend(
+                "unexpected Redis web challenge claim result".into(),
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::challenge_model::{ChallengeType, Nonce};
+    use crate::models::challenge_model::ChallengeType;
     use chrono::Utc;
+    use rand::rngs::OsRng;
 
     async fn test_store() -> RedisNonceStore {
         let url =
@@ -265,5 +338,86 @@ mod tests {
             }
         }
         assert_eq!(winners, 1);
+    }
+
+    async fn redis_time(store: &RedisNonceStore) -> i64 {
+        let (seconds, _microseconds): (i64, i64) = redis::cmd("TIME")
+            .query_async(&mut store.conn.clone())
+            .await
+            .unwrap();
+        seconds
+    }
+
+    #[tokio::test]
+    async fn concurrent_web_claims_have_exactly_one_winner() {
+        let store = test_store().await;
+        let nonce = Nonce::random(&mut OsRng);
+        let expires_at = redis_time(&store).await + 60;
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            handles.push(tokio::spawn(async move {
+                store.claim_web_challenge(nonce, expires_at).await
+            }));
+        }
+
+        let mut winners = 0;
+        for handle in handles {
+            match handle.await.unwrap().unwrap() {
+                WebChallengeClaim::Claimed => winners += 1,
+                WebChallengeClaim::AlreadyClaimed => {}
+                WebChallengeClaim::Expired => panic!("a fresh challenge expired"),
+            }
+        }
+        assert_eq!(winners, 1);
+    }
+
+    #[tokio::test]
+    async fn web_claim_at_expiration_does_not_create_key() {
+        let store = test_store().await;
+        let nonce = Nonce::random(&mut OsRng);
+        let expires_at = redis_time(&store).await;
+
+        assert_eq!(
+            store.claim_web_challenge(nonce, expires_at).await.unwrap(),
+            WebChallengeClaim::Expired
+        );
+        assert!(!store.is_web_challenge_claimed(nonce).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn web_claim_keeps_signed_expiry_and_native_nonce() {
+        let store = test_store().await;
+        let nonce = Nonce::random(&mut OsRng);
+        let id = ChallengeId::new_v4();
+        let mut nonce_object = sample_nonce_object();
+        nonce_object.nonce = nonce;
+        store
+            .put(&id, &nonce_object, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let expires_at = redis_time(&store).await + 60;
+
+        assert!(!store.is_web_challenge_claimed(nonce).await.unwrap());
+        assert_eq!(
+            store.claim_web_challenge(nonce, expires_at).await.unwrap(),
+            WebChallengeClaim::Claimed
+        );
+        assert!(store.is_web_challenge_claimed(nonce).await.unwrap());
+        assert_eq!(
+            store
+                .claim_web_challenge(nonce, expires_at + 60)
+                .await
+                .unwrap(),
+            WebChallengeClaim::AlreadyClaimed
+        );
+        let stored_expiration: i64 = redis::cmd("EXPIRETIME")
+            .arg(format!("web-challenge-replay:{nonce}"))
+            .query_async(&mut store.conn.clone())
+            .await
+            .unwrap();
+        assert_eq!(stored_expiration, expires_at);
+        assert_eq!(store.consume(&id).await.unwrap(), Some(nonce_object));
     }
 }

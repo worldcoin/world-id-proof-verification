@@ -141,7 +141,7 @@ fn verify_v1(fixture: &V1Fixture) -> Result<(), String> {
     }
 }
 
-fn build_v4_fixture() -> Result<V4Fixture, String> {
+fn build_v4_fixture(context: FieldElement) -> Result<V4Fixture, String> {
     let private_key = EdDSAPrivateKey::from_bytes([42u8; 32]);
     let public_key = private_key.public();
     let key_set = AuthenticatorPublicKeySet::new(vec![public_key])
@@ -150,8 +150,6 @@ fn build_v4_fixture() -> Result<V4Fixture, String> {
     let (siblings, root) = vendored_merkle::first_leaf_merkle_path(leaf);
     let inclusion_proof = MerkleInclusionProof::<TREE_DEPTH>::new(root, LEAF_INDEX, siblings);
     let nonce = FieldElement::from(1234567890u64);
-    let context =
-        FieldElement::from_arbitrary_raw_bytes(ChallengeType::Enrollment.as_str().as_bytes());
     let commitment_blinder = FieldElement::from(999u64);
     let commitment = Credential::compute_sub(LEAF_INDEX, commitment_blinder);
 
@@ -201,10 +199,7 @@ fn verify_v4(
 mod tests {
     use super::*;
 
-    #[test]
-    fn ownership_proof_roundtrip_and_public_input_binding() {
-        let mut fixture = build_v4_fixture().expect("generate a real ownership proof");
-        let context = FieldElement::from_arbitrary_raw_bytes(b"enrollment");
+    fn roundtrip_proof(fixture: &mut V4Fixture) -> Vec<u8> {
         // ProveKit's debug transcript requires interaction metadata that is
         // deliberately omitted from the wire format. Restore it for debug tests.
         #[cfg(debug_assertions)]
@@ -214,18 +209,27 @@ mod tests {
         // A protocol upgrade must still fit the existing endpoint limits.
         assert!(fixture.proof.proof.narg_string.len() <= 640 * 1024);
         assert!(fixture.proof.proof.hints.len() <= 640 * 1024);
+        fixture.proof = ciborium::from_reader(bytes.as_slice()).unwrap();
+        #[cfg(debug_assertions)]
+        {
+            fixture.proof.proof.pattern = pattern;
+        }
+        bytes
+    }
+
+    #[test]
+    fn ownership_proof_roundtrip_and_public_input_binding() {
         use base64::Engine as _;
+
+        let context = FieldElement::from_arbitrary_raw_bytes(b"enrollment");
+        let mut fixture = build_v4_fixture(context).expect("generate a real ownership proof");
+        let bytes = roundtrip_proof(&mut fixture);
         let request = api_types::VerificationRequest {
             challenge_id: uuid::Uuid::nil(),
             credential_sub: fixture.commitment.to_string(),
             proof: base64::engine::general_purpose::STANDARD.encode(&bytes),
         };
         assert!(serde_json::to_vec(&request).unwrap().len() <= 1024 * 1024);
-        fixture.proof = ciborium::from_reader(bytes.as_slice()).unwrap();
-        #[cfg(debug_assertions)]
-        {
-            fixture.proof.proof.pattern = pattern;
-        }
         verify_v4(&fixture, context, &EmbeddedZkArtifacts).expect("verify after CBOR roundtrip");
 
         let wrong_context = FieldElement::from_arbitrary_raw_bytes(b"teedi_migration");
@@ -248,6 +252,25 @@ mod tests {
 
         fixture.proof.proof.narg_string[0] ^= 1;
         assert!(verify_v4(&fixture, context, &EmbeddedZkArtifacts).is_err());
+    }
+
+    #[test]
+    fn web_ownership_proof_roundtrip_and_context_binding() {
+        use base64::Engine as _;
+
+        let context = FieldElement::from_arbitrary_raw_bytes(b"web|enrollment");
+        let mut fixture = build_v4_fixture(context).expect("generate a real web ownership proof");
+        let bytes = roundtrip_proof(&mut fixture);
+        let request = api_types::WebVerificationRequest {
+            challenge_token: "x".repeat(4096),
+            credential_sub: fixture.commitment.to_string(),
+            proof: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        };
+        assert!(serde_json::to_vec(&request).unwrap().len() <= 1024 * 1024);
+        verify_v4(&fixture, context, &EmbeddedZkArtifacts).expect("verify after CBOR roundtrip");
+
+        let native_context = FieldElement::from_arbitrary_raw_bytes(b"enrollment");
+        assert!(verify_v4(&fixture, native_context, &EmbeddedZkArtifacts).is_err());
     }
 }
 
@@ -377,7 +400,8 @@ fn main() {
         build_v1_fixture().unwrap_or_else(|error| panic!("v1 fixture setup failed: {error}")),
     );
     let v4_fixture = Arc::new(
-        build_v4_fixture().unwrap_or_else(|error| panic!("v4 fixture setup failed: {error}")),
+        build_v4_fixture(context)
+            .unwrap_or_else(|error| panic!("v4 fixture setup failed: {error}")),
     );
 
     verify_v1(&v1_fixture)

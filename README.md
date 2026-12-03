@@ -2,46 +2,49 @@
 
 # World ID Proof Verification Service
 
-A small HTTP service that verifies **World ID** zero-knowledge proofs of ownership of WorldID account.
+A small HTTP service that verifies **World ID** proofs. The native API verifies
+Semaphore inclusion proofs and v4 ownership proofs. The web API verifies v4
+ownership proofs for web enrollment. The service uses
+[`axum`](https://github.com/tokio-rs/axum) and emits Datadog traces and metrics
+through `telemetry-batteries`.
 
-It validates [Semaphore](https://semaphore.pse.dev/) inclusion proofs (via
-[`semaphore-rs`](https://crates.io/crates/semaphore-rs)) against a challenge timestamp, returning
-whether a submitted proof is accepted. It is built on [`axum`](https://github.com/tokio-rs/axum)
-(tokio / tower / hyper) and emits traces and metrics to Datadog through `telemetry-batteries`.
+[Native](#native) · [Web](#web) · [Build and run](#build)
 
-## How it works
+## Native
 
-A client submits a proof together with an RFC 3339 challenge timestamp. The service:
+The default deployment mode is `DEPLOYMENT_TYPE=native`.
+
+### Native endpoints
+
+| Method | Route | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/verify` | Verify a Semaphore inclusion proof against a challenge timestamp. |
+| `POST` | `/api/v4/zkp/challenge/{challenge_type}` | Issue a Redis-backed challenge for `enrollment` or `teedi_migration`. See [challenge request signing](#challenge-request-signing). |
+| `POST` | `/api/v4/verify` | Verify a v4 ownership proof using a challenge UUID. Requires an [ES256 service JWT](#authentication). |
+| `POST` | `/api/v1/gen` | Generate a test proof when `ENABLE_PROOF_GEN_ENDPOINT=true`. |
+
+### Semaphore verification
+
+A client submits a proof and an RFC 3339 challenge timestamp. The service
+checks the timestamp before verifying the proof.
 
 1. Rejects timestamps that are in the future (beyond a small clock-skew tolerance).
 2. Rejects timestamps older than `RESPONSE_DURATION_SECONDS` (default 300s).
-3. Verifies the Semaphore inclusion proof.
+3. Verifies the [Semaphore](https://semaphore.pse.dev/) inclusion proof using
+   [`semaphore-rs`](https://crates.io/crates/semaphore-rs).
 
 It responds with one of: `proof_accepted`, `proof_rejected`, `old_timestamp`,
 `timestamp_is_in_the_future`, or `wrong_timestamp_format`.
 
-## API
+### Native ownership verification
 
-The server listens on `HTTP_ADDR` (default `0.0.0.0:8080`).
-
-| Method | Route             | Description                                                      |
-|--------|-------------------|------------------------------------------------------------------|
-| `POST` | `/api/v1/verify`  | Verify a World ID / Semaphore proof against a challenge.         |
-| `POST` | `/api/v4/verify`  | Verify a World ID 4.x ownership proof against a single-use challenge. **Requires JWT auth** (`Authorization: Bearer`), see [Authentication](#authentication). |
-| `POST` | `/api/v4/zkp/challenge/{challenge_type}` | Issue a single-use challenge. Supported types: `enrollment`, `teedi_migration`. Request signing is optional during client migration; see below for enabling it in stage. |
-| `POST` | `/api/v4/zkp/web-challenge/{challenge_type}` | Issue a signed web challenge. Available when `DEPLOYMENT_TYPE=web`. |
-| `GET`  | `/health`         | Liveness check; returns service name and version (no dependency checks).  |
-| `GET`  | `/ready`          | Readiness check; `200` when the nonce-store Redis answers `PING`, `503` otherwise. |
-| `POST` | `/api/v1/gen`     | **Optional**, test/staging only — generate a proof. Disabled by default; enabled only when `ENABLE_PROOF_GEN_ENDPOINT=true`. |
-
-> Note: the verification routes are `POST /api/v1/verify` and `POST /api/v4/verify`. There is **no** bare `/verify` route.
-
-`/api/v4/verify` returns a coarse verdict only — `{"msg":"proof_accepted"}` (`200`) or
-`{"msg":"proof_rejected"}` (`401`), with no internal reason. The challenge nonce is only
-consumed on a **successful** verification (single success, enforced by an atomic
-`GETDEL`); a failed check (unknown/expired challenge, unaccepted
-root, invalid proof) leaves it intact so it can be retried until it expires. A dependency
-that cannot give a verdict (gateway or nonce store unreachable) returns `503`.
+Challenge issuance stores a nonce by UUID in Redis using `SET NX EX`.
+`POST /api/v4/verify` looks up that nonce and verifies the proof for the stored
+challenge type. After the proof passes, an atomic `GETDEL` consumes the nonce
+and lets only the winning request return `200 {"msg":"proof_accepted"}`.
+An invalid proof or unaccepted root leaves a valid challenge available until
+expiry. Rejected evidence returns `401 {"msg":"proof_rejected"}`. A gateway or
+Redis failure returns `503`.
 
 The request body is `{"challenge_id": "<uuid>", "credential_sub": "0x<64 hex>",
 "proof": "<base64>"}`, where `proof` is the CBOR encoding of the WIP-103
@@ -49,10 +52,10 @@ The request body is `{"challenge_id": "<uuid>", "credential_sub": "0x<64 hex>",
 base64 — ~760 KiB for a real proof. A blob that fails base64 or CBOR decoding
 gets a coarse `400`; an oversized body or proof component gets `413`.
 
-## Authentication
+### Authentication
 
-`POST /api/v4/verify` is not public: verifier backends authenticate with a JWT.
-There is **no JWKS endpoint** — the accepted keys are static configuration.
+Backend callers of the v4 verification endpoints authenticate with an ES256
+service JWT. The accepted public keys are configured in `JWT_TRUSTED_KEYS`.
 
 - **Transport.** `Authorization: Bearer <jwt>`.
 - **Algorithm.** ES256 (ECDSA P-256) only; any other `alg` (including `none`) is rejected.
@@ -106,24 +109,6 @@ supplied integrity token and matching request key. The stage CI example needs
 only the CI issuer private key and generates request credentials in memory. See
 [client usage and CI setup](client/README.md).
 
-### Web challenges
-
-The separate web deployment sets `DEPLOYMENT_TYPE=web`,
-`WEB_CHALLENGE_ISSUER` to its canonical HTTPS origin, and
-`WEB_CHALLENGE_SIGNING_KEY_ID` to the UUID of its dedicated AWS KMS P-256
-(`ECC_NIST_P256`) signing key. Set `AWS_REGION` to the key's region and grant
-the pod identity permission to sign with that key.
-
-An empty `POST /api/v4/zkp/web-challenge/{challenge_type}` returns `201 Created`
-with `{"version":1,"challenge_token":"<compact ES256 JWS>"}`. The signed payload
-includes the requested `challenge_type` (`enrollment` or `teedi_migration`)
-and a fresh `nonce`. The token expires after one hour. Issuance uses KMS and
-makes zero nonce-store calls.
-
-For web enrollment, the browser reads `nonce` from the signed payload,
-generates the ownership proof for `web|enrollment`, and forwards the original
-token as `world_id_challenge_token`.
-
 ### Example
 
 ```bash
@@ -134,13 +119,88 @@ curl -i -X POST http://localhost:8080/api/v1/verify \
 curl -i http://localhost:8080/health
 ```
 
+## Web
+
+Set `DEPLOYMENT_TYPE=web` to serve the web API and health probes.
+
+### Web endpoints
+
+| Method | Route | Purpose |
+|---|---|---|
+| `POST` | `/api/v4/zkp/web-challenge/{challenge_type}` | Issue a signed web challenge for `enrollment` or `teedi_migration`. |
+| `POST` | `/api/v4/web/verify` | Verify a web enrollment ownership proof and redeem its challenge. Requires a trusted backend caller JWT. |
+
+### Web challenges
+
+An empty `POST /api/v4/zkp/web-challenge/{challenge_type}` returns `201 Created`
+with `{"version":1,"challenge_token":"<compact JWS>"}`. The signed payload
+includes the requested `challenge_type` (`enrollment` or `teedi_migration`)
+and a fresh `nonce`. The token expires after one hour. Issuance uses KMS and
+makes zero nonce-store calls.
+
+For web enrollment, the browser reads `nonce` from the signed payload,
+generates the ownership proof for `web|enrollment`, and forwards the original
+token as `world_id_challenge_token`.
+
+### Web ownership verification
+
+`POST /api/v4/web/verify` requires an ES256 JWT whose `sub` is configured in the web
+deployment's `JWT_TRUSTED_KEYS` and whose signature matches a
+[trusted key for that subject](#authentication).
+The JSON request carries `challenge_token` verbatim, `credential_sub` as
+canonical field-element hex, and `proof` as standard padded base64 of the
+ownership proof CBOR.
+
+The verifier validates the signed enrollment challenge and checks Redis for
+a prior claim before decoding and verifying the proof for `web|enrollment`.
+After the proof passes, Redis uses its own clock to check expiry and claim the
+nonce in one atomic operation. The claim is stored until the signed expiry.
+A successful claim returns
+`200 {"msg":"proof_accepted","credential_sub":"<verified subject>"}`.
+`401` carries `unauthorized` for service auth or `proof_rejected` for rejected
+evidence or replay. Malformed input returns `400`, oversized input returns
+`413`, and a dependency or capacity failure returns `503`.
+
+### Web signing configuration
+
+Set `WEB_CHALLENGE_ISSUER` to the web deployment's canonical HTTPS origin and
+`WEB_CHALLENGE_SIGNING_KEY_ID` to the UUID of its dedicated AWS KMS P-256
+signing key (`ECC_NIST_P256`). Set `WEB_CHALLENGE_SIGNING_KEY_PUBLIC_KEY` to
+the corresponding P-256 SPKI PEM for local challenge verification. Tokens
+use the protected JWS algorithm `ES256`. Set `AWS_REGION` to the key's region
+and grant the pod identity permission to sign with that key using `ECDSA_SHA_256`.
+
+For key rotation, distribute the new key UUID and PEM to all verifiers as
+`WEB_CHALLENGE_SIGNING_KEY_ROTATION_ID` and
+`WEB_CHALLENGE_SIGNING_KEY_ROTATION_PUBLIC_KEY`. Then switch the active signing
+key ID and PEM to the new pair and move the old pair into the rotation settings.
+Keep the old pair there until its last challenge expires. Keep both keys trusted
+during a signing rollback.
+
+With the web challenge settings and authorized AWS credentials, run the KMS
+interoperability check:
+
+```bash
+cargo test --locked --bin world-id-proof-verification \
+  kms_signed_web_challenge_verifies_locally -- --ignored
+```
+
+## Health probes
+
+Both deployment modes serve these probes.
+
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/health` | Return service name and version for liveness. |
+| `GET` | `/ready` | Return `200` when Redis answers `PING` and `503` otherwise. |
+
 ## Build
 
 Requires a Rust toolchain (the project is built and tested against **Rust 1.98.1**) and the usual
 system build dependencies (`build-essential`, `libssl-dev`, `pkg-config`). OpenSSL is built
 vendored, so no system OpenSSL dev headers are strictly required at link time.
 
-The `/api/v4/verify` path enables `world-id-proof`'s `embed-ownership-verifier` feature, whose
+The v4 ownership verifier uses `world-id-proof`'s `embed-ownership-verifier` feature, whose
 build script compiles the bundled Noir ownership circuit. This makes the **Noir toolchain
 (`nargo`, v1.0.0-beta.26) a build-time requirement**, and the build fetches the circuit's
 Noir dependencies from git, so network access is needed at build time. Install with:
@@ -195,29 +255,21 @@ Configuration is read from CLI flags or environment variables (see `src/cfg/conf
 | `SRV_ENV`                    | `prod`        | Deployment environment (`prod`, `staging`, `dev`).           |
 | `SRV_NAME`                   | crate name    | Service name reported by `/health` and telemetry.            |
 | `SRV_VERSION`                | crate version | Service version reported by `/health`.                       |
+| `DEPLOYMENT_TYPE`            | `native`      | Selects the native or web API. Both modes serve health probes. |
 | `HTTP_ADDR`                  | `0.0.0.0:8080` | HTTP listener address. |
 | `DD_AGENT_HOST`              | `127.0.0.1`   | Datadog agent host.                                          |
 | `DD_AGENT_PORT`              | `8126`        | Datadog APM trace-intake port.                              |
 | `DD_STATSD_PORT`             | `8125`        | DogStatsD metrics port.                                     |
 | `RESPONSE_DURATION_SECONDS`  | `300`         | Max accepted age (seconds) of a challenge timestamp.        |
 | `RUST_LOG`                   | `info`        | Log level.                                                  |
-| `ENABLE_PROOF_GEN_ENDPOINT`  | `false`       | Enable the test-only `POST /api/v1/gen` endpoint.            |
-| `REDIS_URL`                  | `redis://127.0.0.1:6379` | Redis connection URL for the single-use nonce store. Carries scheme, host, optional AUTH (`redis://:password@host`) and optional TLS (`rediss://`). |
+| `ENABLE_PROOF_GEN_ENDPOINT`  | `false`       | Enable the test-only `POST /api/v1/gen` endpoint in native mode. |
+| `REDIS_URL`                  | `redis://127.0.0.1:6379` | Redis connection URL for native nonces and web redemption markers. Supports optional AUTH (`redis://:password@host`) and TLS (`rediss://`). |
 | `REDIS_COMMAND_TIMEOUT_MS`   | `2000`        | Per-command (and connect) Redis deadline, in ms. Bounds how long a slow/unreachable Redis blocks a request before it **fails closed**. |
 | `GATEWAY_URL`                | — (required)  | Base URL of the World ID gateway exposing `GET /is-valid-root`. **No default** — the service refuses to start if unset. Must point at a real gateway, not this service's own bind port (`8080`). |
 | `GATEWAY_TIMEOUT`            | `2s`          | Per-request deadline for the gateway call (humantime, e.g. `2s`, `500ms`). |
-| `JWT_TRUSTED_KEYS`           | — (required)  | Trusted JWT public keys for `POST /api/v4/verify`, as a JSON object mapping each service name (`sub`) to `{"current": "<PEM SPKI>", "previous"?: "<PEM SPKI>"}`. **No default** — the service refuses to start if unset, empty, or holding an invalid key. See [Authentication](#authentication). |
+| `JWT_TRUSTED_KEYS`           | — (required)  | Trusted ES256 public keys for backend callers of the ownership verification routes. Maps each service name (`sub`) to `{"current": "<PEM SPKI>", "previous"?: "<PEM SPKI>"}` in JSON. Validated at startup. See [Authentication](#authentication). |
 
 A Datadog agent is expected at `DD_AGENT_HOST` for telemetry export.
-
-### Redis nonce store
-
-Challenge/verify replay-resistance is backed by a single-use nonce stored in
-Redis: written once with `SET … NX EX <ttl>` and consumed at most once with an
-atomic `GETDEL`, so two concurrent verifications of the same challenge can never
-both succeed. If Redis is unavailable the store **fails closed** — issuance
-returns `503` and consumption rejects. `REDIS_URL` selects plain / AUTH / TLS
-connectivity; `REDIS_COMMAND_TIMEOUT_MS` bounds every command.
 
 ## Local development
 
