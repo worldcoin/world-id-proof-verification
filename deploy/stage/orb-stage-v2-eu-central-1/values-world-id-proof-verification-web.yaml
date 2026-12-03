@@ -17,7 +17,7 @@ env:
   SRV_NAME: "world-id-proof-verification-web"
   DEPLOYMENT_TYPE: "web"
   WEB_CHALLENGE_ISSUER: "https://world-id-proof-verification-web.stage.orb.worldcoin.org"
-  WEB_ENROLLMENT_ALLOWED_ORIGIN: "https://authenticator.toolsforhumanity.dev"
+  WEB_CHALLENGE_ALLOWED_ORIGIN: "https://authenticator.toolsforhumanity.dev"
   GATEWAY_URL: "https://gateway.id-infra.worldcoin.dev"
   GATEWAY_TIMEOUT: "2s"
   VERIFICATION_CONCURRENCY: "2"
@@ -100,12 +100,12 @@ httpRoute:
     - matches:
         - method: POST
           path:
-            type: Exact
-            value: /api/v4/zkp/web-challenge/enrollment
+            type: PathPrefix
+            value: /api/v4/zkp/web-challenge
         - method: OPTIONS
           path:
-            type: Exact
-            value: /api/v4/zkp/web-challenge/enrollment
+            type: PathPrefix
+            value: /api/v4/zkp/web-challenge
         - method: POST
           path:
             type: Exact
