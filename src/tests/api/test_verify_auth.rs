@@ -25,8 +25,8 @@ mod verify_auth_endpoint {
     use crate::tests::support::{
         attacker_priv, body_json, deps_with, encode_proof, generate_p256_key, get, mock_deps,
         post_empty, post_json, post_json_authed, sign_token, sign_token_claims, svc_a_current_priv,
-        svc_b_current_priv, test_config, valid_bearer, MockNonceStore, RootVerdict, TEST_SVC,
-        TEST_SVC_B,
+        svc_a_previous_priv, svc_b_current_priv, test_config, valid_bearer, MockNonceStore,
+        RootVerdict, TEST_SVC, TEST_SVC_B,
     };
 
     const VERIFY: &str = "/api/v4/verify";
@@ -171,22 +171,22 @@ mod verify_auth_endpoint {
 
     #[tokio::test]
     async fn cross_sub_impersonation_is_unauthorized() {
-        // sub=service-b but signed with test-service's key.
-        let resp = post_json_authed(
-            app(),
-            VERIFY,
-            &sample_request(),
-            &bearer(TEST_SVC_B, svc_a_current_priv()),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(msg_of(resp).await, "unauthorized");
+        let app = app();
+        for key in [svc_a_current_priv(), svc_a_previous_priv()] {
+            let token = bearer(TEST_SVC_B, key);
+            let resp = post_json_authed(app.clone(), VERIFY, &sample_request(), &token).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(msg_of(resp).await, "unauthorized");
+        }
     }
 
     #[tokio::test]
-    async fn valid_current_key_token_passes_auth() {
-        let resp = post_json_authed(app(), VERIFY, &sample_request(), &valid_bearer()).await;
-        assert_eq!(msg_of(resp).await, "proof_rejected");
+    async fn current_and_previous_key_tokens_pass_auth() {
+        let app = app();
+        for token in [valid_bearer(), bearer(TEST_SVC, svc_a_previous_priv())] {
+            let resp = post_json_authed(app.clone(), VERIFY, &sample_request(), &token).await;
+            assert_eq!(msg_of(resp).await, "proof_rejected");
+        }
     }
 
     #[tokio::test]

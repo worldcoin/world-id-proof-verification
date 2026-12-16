@@ -63,11 +63,13 @@ service JWT. The accepted public keys are configured in `JWT_TRUSTED_KEYS`.
   `nbf` is optional and must be a numeric date when present. The time checks
   allow 60 seconds of clock skew. Additional claims, including `iss` and `aud`,
   are ignored.
-- **Identity binding.** `JWT_TRUSTED_KEYS` maps each service name to one
-  ML-DSA-65 SPKI public key in `current`. The signature must verify against the
-  key registered for its own `sub`.
-- **Key rotation.** Coordinate the new signer key and the verifier's `current`
-  key before resuming bearer traffic.
+- **Identity binding.** `JWT_TRUSTED_KEYS` maps each service name to its
+  ML-DSA-65 SPKI public keys. The signature must verify against a key
+  registered for its own `sub`.
+- **Key rotation.** Configure a `current` and an optional `previous` ML-DSA-65
+  key. To rotate, promote the old `current` to `previous`, add the new
+  `current`, and deploy the verifier config before switching the signer.
+  Remove `previous` after the last token it signed can no longer be accepted.
 - **Rejection.** Missing, malformed, wrong-algorithm, unknown-`sub`,
   wrong-signature, expired, or not-yet-valid tokens all get a coarse `401`
   (`{"msg":"unauthorized"}`) that never discloses which check failed; the failure
@@ -271,7 +273,7 @@ Configuration is read from CLI flags or environment variables (see `src/cfg/conf
 | `REDIS_COMMAND_TIMEOUT_MS`   | `2000`        | Per-command (and connect) Redis deadline, in ms. Bounds how long a slow/unreachable Redis blocks a request before it **fails closed**. |
 | `GATEWAY_URL`                | — (required)  | Base URL of the World ID gateway exposing `GET /is-valid-root`. **No default** — the service refuses to start if unset. Must point at a real gateway, not this service's own bind port (`8080`). |
 | `GATEWAY_TIMEOUT`            | `2s`          | Per-request deadline for the gateway call (humantime, e.g. `2s`, `500ms`). |
-| `JWT_TRUSTED_KEYS`           | — (required)  | Trusted ML-DSA-65 keys for backend callers of the ownership verification routes. Maps each service name (`sub`) to `{"current": "<PEM SPKI>"}` in JSON. Validated at startup. See [Authentication](#authentication). |
+| `JWT_TRUSTED_KEYS`           | — (required)  | Trusted ML-DSA-65 keys for backend callers of the ownership verification routes. Maps each service name (`sub`) to `{"current": "<PEM SPKI>", "previous"?: "<PEM SPKI>"}` in JSON. Validated at startup. See [Authentication](#authentication). |
 
 A Datadog agent is expected at `DD_AGENT_HOST` for telemetry export.
 

@@ -417,12 +417,13 @@ pub fn generate_p256_key() -> PKey<Private> {
     PKey::from_ec_key(ec).unwrap()
 }
 
-// Separate ML-DSA-65 keypairs for the two trusted JWT subjects and an untrusted signer.
+// The first JWT subject has two ML-DSA-65 keys during rotation. The second has one.
 pub const TEST_SVC: &str = "test-service";
 pub const TEST_SVC_B: &str = "service-b";
 
 struct TestKeys {
     svc_a_current: PKey<Private>,
+    svc_a_previous: PKey<Private>,
     svc_b_current: PKey<Private>,
     attacker: PKey<Private>,
 }
@@ -435,6 +436,7 @@ fn keys() -> &'static TestKeys {
     };
     KEYS.get_or_init(|| TestKeys {
         svc_a_current: generate(1),
+        svc_a_previous: generate(4),
         svc_b_current: generate(2),
         attacker: generate(3),
     })
@@ -442,6 +444,10 @@ fn keys() -> &'static TestKeys {
 
 pub fn svc_a_current_priv() -> &'static PKey<Private> {
     &keys().svc_a_current
+}
+
+pub fn svc_a_previous_priv() -> &'static PKey<Private> {
+    &keys().svc_a_previous
 }
 
 pub fn svc_b_current_priv() -> &'static PKey<Private> {
@@ -464,7 +470,10 @@ pub fn test_jwt_trusted_keys_json() -> String {
     let public_pem =
         |key: &PKey<Private>| String::from_utf8(key.public_key_to_pem().unwrap()).unwrap();
     serde_json::json!({
-        TEST_SVC: { "current": public_pem(svc_a_current_priv()) },
+        TEST_SVC: {
+            "current": public_pem(svc_a_current_priv()),
+            "previous": public_pem(svc_a_previous_priv()),
+        },
         TEST_SVC_B: { "current": public_pem(svc_b_current_priv()) },
     })
     .to_string()

@@ -178,7 +178,7 @@ pub struct Config {
     #[arg(long, env, value_parser = humantime::parse_duration, default_value = "2s")]
     pub gateway_timeout: Duration,
     /// Trusted ML-DSA-65 public keys for backend callers of the ownership verification
-    /// routes, as JSON `{"svc":{"current":"<PEM SPKI>"}}`.
+    /// routes, as JSON `{"svc":{"current":"<PEM SPKI>","previous"?:"<PEM SPKI>"}}`.
     /// Required and validated at startup.
     #[arg(long, env)]
     pub jwt_trusted_keys: String,

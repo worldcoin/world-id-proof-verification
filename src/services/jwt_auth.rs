@@ -23,13 +23,33 @@ const LEEWAY_SECONDS: u64 = 60;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawServiceKey {
+struct RawServiceKeys {
     current: String,
+    previous: Option<String>,
+}
+
+struct ServiceKeys {
+    current: PKey<Public>,
+    previous: Option<PKey<Public>>,
+}
+
+impl ServiceKeys {
+    fn verify_signature(&self, signing_input: &[u8], signature: &[u8]) -> Result<(), AuthError> {
+        for key in std::iter::once(&self.current).chain(self.previous.iter()) {
+            let verified = Verifier::new_without_digest(key)
+                .and_then(|mut verifier| verifier.verify_oneshot(signature, signing_input))
+                .map_err(|_| AuthError::ValidationFailed)?;
+            if verified {
+                return Ok(());
+            }
+        }
+        Err(AuthError::BadSignature)
+    }
 }
 
 /// Trusted public keys keyed by service name (`sub`), built once at startup.
 pub struct JwtKeyStore {
-    keys: HashMap<String, PKey<Public>>,
+    keys: HashMap<String, ServiceKeys>,
 }
 
 /// Rejection reason. All map to a coarse `401`; the variant only tags telemetry.
@@ -80,8 +100,10 @@ impl AuthError {
                 "JWT claims must be an object with a string sub and a numeric nbf if present"
             }
             Self::MissingOrInvalidExp => "JWT exp claim is missing or is not a valid numeric date",
-            Self::UnknownSub => "JWT sub has no configured trusted public key",
-            Self::BadSignature => "JWT signature did not verify against the configured key for sub",
+            Self::UnknownSub => "JWT sub has no configured trusted public keys",
+            Self::BadSignature => {
+                "JWT signature did not verify against the configured keys for sub"
+            }
             Self::Expired => "JWT has expired beyond the 60-second clock-skew allowance",
             Self::NotYetValid => {
                 "JWT nbf is in the future beyond the 60-second clock-skew allowance"
@@ -92,22 +114,32 @@ impl AuthError {
 }
 
 impl JwtKeyStore {
-    /// Parses one ML-DSA-65 SPKI PEM per service in `{service: {current: <PEM>}}`.
+    /// Parses ML-DSA-65 SPKI PEMs in `{service: {current: <PEM>, previous?: <PEM>}}`.
     pub fn from_json(raw: &str) -> eyre::Result<Self> {
-        let parsed: HashMap<String, RawServiceKey> = serde_json::from_str(raw)
-            .wrap_err("jwt_trusted_keys must be a JSON object of {service: {current}}")?;
+        let parsed: HashMap<String, RawServiceKeys> = serde_json::from_str(raw).wrap_err(
+            "jwt_trusted_keys must be a JSON object of {service: {current, previous?}}",
+        )?;
         if parsed.is_empty() {
             bail!("jwt_trusted_keys must configure at least one trusted service key");
         }
 
         let mut keys = HashMap::with_capacity(parsed.len());
-        for (sub, raw_key) in parsed {
-            let key = PKey::public_key_from_pem(raw_key.current.as_bytes())
-                .wrap_err_with(|| format!("invalid `current` public key for service {sub:?}"))?;
-            if !key.is_a(KeyType::ML_DSA_65) {
-                bail!("public key for service {sub:?} must be ML-DSA-65");
-            }
-            keys.insert(sub, key);
+        for (sub, raw_keys) in parsed {
+            let parse_key = |slot: &str, pem: &str| -> eyre::Result<PKey<Public>> {
+                let key = PKey::public_key_from_pem(pem.as_bytes())
+                    .wrap_err_with(|| format!("invalid `{slot}` public key for service {sub:?}"))?;
+                if !key.is_a(KeyType::ML_DSA_65) {
+                    bail!("`{slot}` public key for service {sub:?} must be ML-DSA-65");
+                }
+                Ok(key)
+            };
+            let current = parse_key("current", &raw_keys.current)?;
+            let previous = raw_keys
+                .previous
+                .as_deref()
+                .map(|pem| parse_key("previous", pem))
+                .transpose()?;
+            keys.insert(sub, ServiceKeys { current, previous });
         }
         Ok(Self { keys })
     }
@@ -136,13 +168,13 @@ impl JwtKeyStore {
 
         let claims = decode_json_segment(payload)?;
         let claims = claims.as_object().ok_or(AuthError::InvalidClaims)?;
-        // The unverified subject selects the public key for the signature check.
+        // The unverified subject selects the trusted keys for the signature check.
         let sub = claims
             .get("sub")
             .ok_or(AuthError::MissingSub)?
             .as_str()
             .ok_or(AuthError::InvalidClaims)?;
-        let key = self.keys.get(sub).ok_or(AuthError::UnknownSub)?;
+        let service_keys = self.keys.get(sub).ok_or(AuthError::UnknownSub)?;
 
         let signature = data_encoding::BASE64URL_NOPAD
             .decode(encoded_signature.as_bytes())
@@ -150,12 +182,7 @@ impl JwtKeyStore {
         if signature.len() != ML_DSA_65_SIGNATURE_BYTES {
             return Err(AuthError::BadSignature);
         }
-        let verified = Verifier::new_without_digest(key)
-            .and_then(|mut verifier| verifier.verify_oneshot(&signature, signing_input.as_bytes()))
-            .map_err(|_| AuthError::ValidationFailed)?;
-        if !verified {
-            return Err(AuthError::BadSignature);
-        }
+        service_keys.verify_signature(signing_input.as_bytes(), &signature)?;
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -290,18 +317,20 @@ mod tests {
         let pem = public_key_pem(KeyType::ML_DSA_65);
         let raw = serde_json::json!({"svc": {"current": pem}});
         let store = JwtKeyStore::from_json(&raw.to_string()).expect("valid config");
-        assert!(store.keys.contains_key("svc"));
+        assert!(store.keys["svc"].previous.is_none());
     }
 
     #[test]
-    fn previous_key_is_rejected() {
+    fn current_and_previous_entries_load_both_keys() {
         let pem = public_key_pem(KeyType::ML_DSA_65);
         let raw = serde_json::json!({"svc": {"current": pem, "previous": pem}});
-        assert!(JwtKeyStore::from_json(&raw.to_string()).is_err());
+        let store = JwtKeyStore::from_json(&raw.to_string()).expect("valid config");
+        assert!(store.keys["svc"].previous.is_some());
     }
 
     #[test]
-    fn other_key_algorithms_are_rejected() {
+    fn other_key_algorithms_are_rejected_in_both_slots() {
+        let ml_dsa_65_pem = public_key_pem(KeyType::ML_DSA_65);
         for pem in [
             public_key_pem(KeyType::ML_DSA_44),
             String::from_utf8(
@@ -312,8 +341,10 @@ mod tests {
             )
             .unwrap(),
         ] {
-            let raw = serde_json::json!({"svc": {"current": pem}});
-            assert!(JwtKeyStore::from_json(&raw.to_string()).is_err());
+            for (current, previous) in [(&ml_dsa_65_pem, &pem), (&pem, &ml_dsa_65_pem)] {
+                let raw = serde_json::json!({"svc": {"current": current, "previous": previous}});
+                assert!(JwtKeyStore::from_json(&raw.to_string()).is_err());
+            }
         }
     }
 }

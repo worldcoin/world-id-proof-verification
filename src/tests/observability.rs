@@ -18,7 +18,8 @@ use world_id_proof_verification::models::challenge_model::{ChallengeType, NonceO
 
 use super::support::{
     attacker_priv, body_json, deps_with, encode_proof, mock_deps, sign_token, sign_token_claims,
-    svc_a_current_priv, test_config, valid_bearer, MockNonceStore, RootVerdict, TEST_SVC,
+    svc_a_current_priv, svc_a_previous_priv, test_config, valid_bearer, MockNonceStore,
+    RootVerdict, TEST_SVC,
 };
 
 #[derive(Clone, Default)]
@@ -223,12 +224,7 @@ async fn auth_failure_is_visible_at_info_and_correlated_without_secrets() {
 async fn auth_rejection_reasons_reach_outcome_logs() {
     use serde_json::json;
 
-    let sign = |claims: Value| {
-        format!(
-            "Bearer {}",
-            sign_token_claims(&claims, svc_a_current_priv())
-        )
-    };
+    let sign = |claims: Value, key| format!("Bearer {}", sign_token_claims(&claims, key));
     let bearer = |sub, key, exp, nbf| format!("Bearer {}", sign_token(sub, key, exp, nbf));
     let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"ML-DSA-65"}"#);
     let bad_json = data_encoding::BASE64URL_NOPAD.encode(b"{secret-payload-marker");
@@ -245,25 +241,37 @@ async fn auth_rejection_reasons_reach_outcome_logs() {
         ),
         (Some(format!("Bearer {unsigned_header}.e30.")), "bad_alg"),
         (Some(format!("Bearer {es256_header}.e30.")), "bad_alg"),
-        (Some(sign(json!({"exp": 9999999999u64}))), "missing_sub"),
         (
-            Some(sign(json!({"sub": 123, "exp": 9999999999u64}))),
+            Some(sign(json!({"exp": 9999999999u64}), svc_a_current_priv())),
+            "missing_sub",
+        ),
+        (
+            Some(sign(
+                json!({"sub": 123, "exp": 9999999999u64}),
+                svc_a_current_priv(),
+            )),
             "invalid_claims",
         ),
         (
-            Some(sign(json!({"sub": TEST_SVC}))),
+            Some(sign(json!({"sub": TEST_SVC}), svc_a_current_priv())),
             "missing_or_invalid_exp",
         ),
         (
-            Some(sign(json!({"sub": TEST_SVC, "exp": "secret-exp-marker"}))),
+            Some(sign(json!({"sub": TEST_SVC}), svc_a_previous_priv())),
             "missing_or_invalid_exp",
         ),
         (
-            Some(sign(json!({
-                "sub": TEST_SVC,
-                "exp": 9999999999u64,
-                "nbf": "secret-nbf-marker"
-            }))),
+            Some(sign(
+                json!({"sub": TEST_SVC, "exp": "secret-exp-marker"}),
+                svc_a_current_priv(),
+            )),
+            "missing_or_invalid_exp",
+        ),
+        (
+            Some(sign(
+                json!({"sub": TEST_SVC, "exp": 9999999999u64, "nbf": "secret-nbf-marker"}),
+                svc_a_current_priv(),
+            )),
             "invalid_claims",
         ),
         (
@@ -281,6 +289,10 @@ async fn auth_rejection_reasons_reach_outcome_logs() {
         ),
         (
             Some(bearer(TEST_SVC, svc_a_current_priv(), -120, None)),
+            "expired",
+        ),
+        (
+            Some(bearer(TEST_SVC, svc_a_previous_priv(), -120, None)),
             "expired",
         ),
         (
