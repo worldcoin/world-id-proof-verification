@@ -1,4 +1,4 @@
-//! JWT auth for ownership verification: ML-DSA-65 bearer tokens verified against
+//! JWT auth for ownership verification: ES256 and ML-DSA-65 bearer tokens verified against
 //! per-service public keys configured at startup (no JWKS).
 
 use std::collections::HashMap;
@@ -11,13 +11,14 @@ use axum::http::{header::AUTHORIZATION, request::Parts, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use eyre::{bail, Context};
+use jsonwebtoken::{crypto, Algorithm, DecodingKey};
+use openssl::nid::Nid;
 use openssl::pkey::{KeyType, PKey, Public};
 use openssl::sign::Verifier;
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
-const BEARER_ALGORITHM: &str = "ML-DSA-65";
 const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
 const LEEWAY_SECONDS: u64 = 60;
 
@@ -28,17 +29,55 @@ struct RawServiceKeys {
     previous: Option<String>,
 }
 
+enum TrustedKey {
+    Es256(DecodingKey),
+    MlDsa65(PKey<Public>),
+}
+
+impl TrustedKey {
+    fn from_pem(pem: &str) -> eyre::Result<Self> {
+        let key = PKey::public_key_from_pem(pem.as_bytes())?;
+        if key.is_a(KeyType::ML_DSA_65) {
+            return Ok(Self::MlDsa65(key));
+        }
+        if key.ec_key().ok().and_then(|ec| ec.group().curve_name()) == Some(Nid::X9_62_PRIME256V1) {
+            return Ok(Self::Es256(DecodingKey::from_ec_pem(pem.as_bytes())?));
+        }
+        bail!("expected a P-256 or ML-DSA-65 public key")
+    }
+}
+
 struct ServiceKeys {
-    current: PKey<Public>,
-    previous: Option<PKey<Public>>,
+    current: TrustedKey,
+    previous: Option<TrustedKey>,
 }
 
 impl ServiceKeys {
-    fn verify_signature(&self, signing_input: &[u8], signature: &[u8]) -> Result<(), AuthError> {
+    fn verify_signature(
+        &self,
+        alg: &str,
+        signing_input: &[u8],
+        signature: &str,
+    ) -> Result<(), AuthError> {
         for key in std::iter::once(&self.current).chain(self.previous.iter()) {
-            let verified = Verifier::new_without_digest(key)
-                .and_then(|mut verifier| verifier.verify_oneshot(signature, signing_input))
-                .map_err(|_| AuthError::ValidationFailed)?;
+            let verified = match (alg, key) {
+                ("ES256", TrustedKey::Es256(key)) => {
+                    crypto::verify(signature, signing_input, key, Algorithm::ES256)
+                        .map_err(|_| AuthError::Malformed)?
+                }
+                ("ML-DSA-65", TrustedKey::MlDsa65(key)) => {
+                    let signature = data_encoding::BASE64URL_NOPAD
+                        .decode(signature.as_bytes())
+                        .map_err(|_| AuthError::Malformed)?;
+                    if signature.len() != ML_DSA_65_SIGNATURE_BYTES {
+                        return Err(AuthError::BadSignature);
+                    }
+                    Verifier::new_without_digest(key)
+                        .and_then(|mut verifier| verifier.verify_oneshot(&signature, signing_input))
+                        .map_err(|_| AuthError::ValidationFailed)?
+                }
+                _ => continue,
+            };
             if verified {
                 return Ok(());
             }
@@ -94,7 +133,7 @@ impl AuthError {
             Self::MissingToken => "Authorization header or bearer token is missing",
             Self::BadScheme => "Authorization header must use Bearer <jwt>",
             Self::Malformed => "JWT structure, encoding, or JSON is malformed",
-            Self::BadAlg => "JWT algorithm is unsupported; ML-DSA-65 is required",
+            Self::BadAlg => "JWT algorithm is unsupported; expected ES256 or ML-DSA-65",
             Self::MissingSub => "JWT is missing the required sub claim",
             Self::InvalidClaims => {
                 "JWT claims must be an object with a string sub and a numeric nbf if present"
@@ -114,7 +153,7 @@ impl AuthError {
 }
 
 impl JwtKeyStore {
-    /// Parses ML-DSA-65 SPKI PEMs in `{service: {current: <PEM>, previous?: <PEM>}}`.
+    /// Parses P-256 or ML-DSA-65 SPKI PEMs in `{service: {current: <PEM>, previous?: <PEM>}}`.
     pub fn from_json(raw: &str) -> eyre::Result<Self> {
         let parsed: HashMap<String, RawServiceKeys> = serde_json::from_str(raw).wrap_err(
             "jwt_trusted_keys must be a JSON object of {service: {current, previous?}}",
@@ -125,13 +164,9 @@ impl JwtKeyStore {
 
         let mut keys = HashMap::with_capacity(parsed.len());
         for (sub, raw_keys) in parsed {
-            let parse_key = |slot: &str, pem: &str| -> eyre::Result<PKey<Public>> {
-                let key = PKey::public_key_from_pem(pem.as_bytes())
-                    .wrap_err_with(|| format!("invalid `{slot}` public key for service {sub:?}"))?;
-                if !key.is_a(KeyType::ML_DSA_65) {
-                    bail!("`{slot}` public key for service {sub:?} must be ML-DSA-65");
-                }
-                Ok(key)
+            let parse_key = |slot: &str, pem: &str| {
+                TrustedKey::from_pem(pem)
+                    .wrap_err_with(|| format!("invalid `{slot}` public key for service {sub:?}"))
             };
             let current = parse_key("current", &raw_keys.current)?;
             let previous = raw_keys
@@ -154,7 +189,7 @@ impl JwtKeyStore {
             .get("alg")
             .and_then(Value::as_str)
             .ok_or(AuthError::Malformed)?;
-        if alg != BEARER_ALGORITHM {
+        if !matches!(alg, "ES256" | "ML-DSA-65") {
             return Err(AuthError::BadAlg);
         }
         // No critical JOSE extensions are supported. JWTs use base64url payloads.
@@ -176,13 +211,7 @@ impl JwtKeyStore {
             .ok_or(AuthError::InvalidClaims)?;
         let service_keys = self.keys.get(sub).ok_or(AuthError::UnknownSub)?;
 
-        let signature = data_encoding::BASE64URL_NOPAD
-            .decode(encoded_signature.as_bytes())
-            .map_err(|_| AuthError::Malformed)?;
-        if signature.len() != ML_DSA_65_SIGNATURE_BYTES {
-            return Err(AuthError::BadSignature);
-        }
-        service_keys.verify_signature(signing_input.as_bytes(), &signature)?;
+        service_keys.verify_signature(alg, signing_input.as_bytes(), encoded_signature)?;
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -334,7 +363,7 @@ mod tests {
         for pem in [
             public_key_pem(KeyType::ML_DSA_44),
             String::from_utf8(
-                PKey::ec_gen("prime256v1")
+                PKey::ec_gen("secp384r1")
                     .unwrap()
                     .public_key_to_pem()
                     .unwrap(),

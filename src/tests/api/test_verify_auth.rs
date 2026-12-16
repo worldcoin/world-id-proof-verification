@@ -9,8 +9,10 @@ mod verify_auth_endpoint {
     use axum::http::StatusCode;
     use axum::response::Response;
     use chrono::Utc;
-    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-    use openssl::pkey::{PKey, Private};
+    use openssl::{
+        pkey::{PKey, Private},
+        sign::Signer,
+    };
     use serde_json::json;
     use world_id_primitives::FieldElement;
     use world_id_proof::WhirR1CSProof;
@@ -20,6 +22,7 @@ mod verify_auth_endpoint {
             challenge_model::ChallengeId,
             ownership_model::{OwnershipProof, OwnershipVerificationRequest},
         },
+        services::jwt_auth::{AuthError, JwtKeyStore},
     };
 
     use crate::tests::support::{
@@ -92,18 +95,40 @@ mod verify_auth_endpoint {
         assert_eq!(msg_of(resp).await, "unauthorized");
     }
 
+    #[test]
+    fn both_algorithms_support_same_type_rotation_and_retirement() {
+        let pem =
+            |key: &PKey<Private>| String::from_utf8(key.public_key_to_pem().unwrap()).unwrap();
+        for (current, previous) in [
+            (svc_a_current_priv(), svc_b_current_priv()),
+            (svc_a_previous_priv(), &generate_p256_key()),
+        ] {
+            let keys = json!({TEST_SVC: {"current": pem(current), "previous": pem(previous)}});
+            let rotating = JwtKeyStore::from_json(&keys.to_string()).unwrap();
+            let old = sign_token(TEST_SVC, previous, 3600, None);
+            let new = sign_token(TEST_SVC, current, 3600, None);
+            assert_eq!(rotating.authenticate(&old).unwrap(), TEST_SVC);
+            assert_eq!(rotating.authenticate(&new).unwrap(), TEST_SVC);
+
+            let keys = json!({TEST_SVC: {"current": pem(current)}});
+            let retired = JwtKeyStore::from_json(&keys.to_string()).unwrap();
+            assert_eq!(retired.authenticate(&old), Err(AuthError::BadSignature));
+            assert_eq!(retired.authenticate(&new).unwrap(), TEST_SVC);
+        }
+    }
+
     #[tokio::test]
-    async fn es256_bearer_token_is_unauthorized() {
+    async fn ml_dsa_signature_over_an_es256_header_is_unauthorized() {
+        let base64 = data_encoding::BASE64URL_NOPAD;
+        let header = base64.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
         let claims = json!({"sub": TEST_SVC, "exp": Utc::now().timestamp() + 3600});
-        let p256 = generate_p256_key().private_key_to_pem_pkcs8().unwrap();
-        let token = encode(
-            &Header::new(Algorithm::ES256),
-            &claims,
-            &EncodingKey::from_ec_pem(&p256).unwrap(),
-        )
-        .unwrap();
-        let resp =
-            post_json_authed(app(), VERIFY, &sample_request(), &format!("Bearer {token}")).await;
+        let input = format!("{header}.{}", base64.encode(claims.to_string().as_bytes()));
+        let signature = Signer::new_without_digest(svc_a_current_priv())
+            .unwrap()
+            .sign_oneshot_to_vec(input.as_bytes())
+            .unwrap();
+        let token = format!("Bearer {input}.{}", base64.encode(&signature));
+        let resp = post_json_authed(app(), VERIFY, &sample_request(), &token).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(msg_of(resp).await, "unauthorized");
     }
@@ -181,7 +206,7 @@ mod verify_auth_endpoint {
     }
 
     #[tokio::test]
-    async fn current_and_previous_key_tokens_pass_auth() {
+    async fn ml_dsa_and_legacy_es256_tokens_for_the_same_subject_pass_auth() {
         let app = app();
         for token in [valid_bearer(), bearer(TEST_SVC, svc_a_previous_priv())] {
             let resp = post_json_authed(app.clone(), VERIFY, &sample_request(), &token).await;

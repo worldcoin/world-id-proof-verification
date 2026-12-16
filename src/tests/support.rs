@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{body::Body, http::Request, response::Response, Router};
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use openssl::{
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
@@ -417,7 +418,7 @@ pub fn generate_p256_key() -> PKey<Private> {
     PKey::from_ec_key(ec).unwrap()
 }
 
-// The first JWT subject has two ML-DSA-65 keys during rotation. The second has one.
+// The first subject is rotating from ES256 to ML-DSA-65. The second has one key.
 pub const TEST_SVC: &str = "test-service";
 pub const TEST_SVC_B: &str = "service-b";
 
@@ -436,7 +437,7 @@ fn keys() -> &'static TestKeys {
     };
     KEYS.get_or_init(|| TestKeys {
         svc_a_current: generate(1),
-        svc_a_previous: generate(4),
+        svc_a_previous: generate_p256_key(),
         svc_b_current: generate(2),
         attacker: generate(3),
     })
@@ -483,7 +484,7 @@ pub fn test_jwt_keys() -> Arc<JwtKeyStore> {
     Arc::new(JwtKeyStore::from_json(&test_jwt_trusted_keys_json()).expect("valid test key config"))
 }
 
-/// Signs an ML-DSA-65 token for `sub`; `exp_offset`/`nbf_offset` are seconds from now
+/// Signs a token for `sub`; `exp_offset`/`nbf_offset` are seconds from now
 /// (negative = past).
 pub fn sign_token(
     sub: &str,
@@ -501,6 +502,15 @@ pub fn sign_token(
 }
 
 pub fn sign_token_claims(claims: &impl Serialize, key: &PKey<Private>) -> String {
+    if key.is_a(KeyType::EC) {
+        let pem = key.private_key_to_pem_pkcs8().unwrap();
+        return encode(
+            &Header::new(Algorithm::ES256),
+            claims,
+            &EncodingKey::from_ec_pem(&pem).unwrap(),
+        )
+        .unwrap();
+    }
     let base64 = data_encoding::BASE64URL_NOPAD;
     let header = base64.encode(br#"{"alg":"ML-DSA-65","typ":"JWT"}"#);
     let payload = base64.encode(&serde_json::to_vec(claims).unwrap());

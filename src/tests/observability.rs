@@ -229,7 +229,7 @@ async fn auth_rejection_reasons_reach_outcome_logs() {
     let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"ML-DSA-65"}"#);
     let bad_json = data_encoding::BASE64URL_NOPAD.encode(b"{secret-payload-marker");
     let unsigned_header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"none"}"#);
-    let es256_header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"ES256"}"#);
+    let hs256_header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"HS256"}"#);
     let cases = [
         (None, "missing_token"),
         (Some("Bearer   ".into()), "missing_token"),
@@ -240,7 +240,7 @@ async fn auth_rejection_reasons_reach_outcome_logs() {
             "malformed",
         ),
         (Some(format!("Bearer {unsigned_header}.e30.")), "bad_alg"),
-        (Some(format!("Bearer {es256_header}.e30.")), "bad_alg"),
+        (Some(format!("Bearer {hs256_header}.e30.")), "bad_alg"),
         (
             Some(sign(json!({"exp": 9999999999u64}), svc_a_current_priv())),
             "missing_sub",
