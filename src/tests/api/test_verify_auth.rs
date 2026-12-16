@@ -28,8 +28,8 @@ mod verify_auth_endpoint {
     use crate::tests::support::{
         attacker_priv, body_json, deps_with, encode_proof, generate_p256_key, get, mock_deps,
         post_empty, post_json, post_json_authed, sign_token, sign_token_claims, svc_a_current_priv,
-        svc_a_previous_priv, svc_b_current_priv, test_config, valid_bearer, MockNonceStore,
-        RootVerdict, TEST_SVC, TEST_SVC_B,
+        svc_a_previous_priv, svc_b_current_priv, test_config, test_jwt_keys, valid_bearer,
+        MockNonceStore, RootVerdict, TEST_SVC, TEST_SVC_B,
     };
 
     const VERIFY: &str = "/api/v4/verify";
@@ -118,19 +118,71 @@ mod verify_auth_endpoint {
     }
 
     #[tokio::test]
-    async fn ml_dsa_signature_over_an_es256_header_is_unauthorized() {
+    async fn valid_ml_dsa_signatures_cannot_override_the_header_policy() {
+        let app = app();
         let base64 = data_encoding::BASE64URL_NOPAD;
-        let header = base64.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
         let claims = json!({"sub": TEST_SVC, "exp": Utc::now().timestamp() + 3600});
-        let input = format!("{header}.{}", base64.encode(claims.to_string().as_bytes()));
-        let signature = Signer::new_without_digest(svc_a_current_priv())
-            .unwrap()
-            .sign_oneshot_to_vec(input.as_bytes())
-            .unwrap();
-        let token = format!("Bearer {input}.{}", base64.encode(&signature));
-        let resp = post_json_authed(app(), VERIFY, &sample_request(), &token).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(msg_of(resp).await, "unauthorized");
+        let payload = base64.encode(claims.to_string().as_bytes());
+        for header in [
+            json!({"alg": "ES256"}),
+            json!({"alg": "ML-DSA-65", "crit": []}),
+            json!({"alg": "ML-DSA-65", "crit": ["ext"], "ext": true}),
+            json!({"alg": "ML-DSA-65", "b64": false}),
+            json!({"alg": "ML-DSA-65", "typ": "service-token"}),
+        ] {
+            let input = format!("{}.{payload}", base64.encode(header.to_string().as_bytes()));
+            let signature = Signer::new_without_digest(svc_a_current_priv())
+                .unwrap()
+                .sign_oneshot_to_vec(input.as_bytes())
+                .unwrap();
+            let token = format!("Bearer {input}.{}", base64.encode(&signature));
+            let resp = post_json_authed(app.clone(), VERIFY, &sample_request(), &token).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(msg_of(resp).await, "unauthorized");
+        }
+    }
+
+    #[test]
+    fn both_algorithms_require_valid_claims_and_enforce_clock_skew() {
+        let keys = test_jwt_keys();
+        let now = Utc::now().timestamp();
+        for key in [svc_a_current_priv(), svc_a_previous_priv()] {
+            for claims in [
+                json!({"sub": TEST_SVC}),
+                json!({"sub": TEST_SVC, "exp": now - 90}),
+                json!({"sub": TEST_SVC, "exp": now + 300, "nbf": now + 90}),
+                json!({"sub": TEST_SVC, "exp": now + 300, "iat": now + 90}),
+                json!({"sub": TEST_SVC, "exp": now + 300, "nbf": -0.5}),
+                json!({"sub": TEST_SVC, "exp": now + 300, "aud": 42}),
+                json!({"sub": TEST_SVC, "exp": 1e30}),
+            ] {
+                assert!(
+                    keys.authenticate(&sign_token_claims(&claims, key)).is_err(),
+                    "accepted invalid test claims {claims}"
+                );
+            }
+            assert_eq!(
+                keys.authenticate(&sign_token(TEST_SVC, key, -30, None))
+                    .unwrap(),
+                TEST_SVC
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_and_extended_signatures_are_rejected() {
+        let keys = test_jwt_keys();
+        let base64 = data_encoding::BASE64URL_NOPAD;
+        for key in [svc_a_current_priv(), svc_a_previous_priv()] {
+            let token = sign_token(TEST_SVC, key, 300, None);
+            let (input, sig) = token.rsplit_once('.').unwrap();
+            let mut signature = base64.decode(sig.as_bytes()).unwrap();
+            signature.push(0);
+            for bytes in [&signature[..], &signature[..signature.len() - 2]] {
+                let token = format!("{input}.{}", base64.encode(bytes));
+                assert_eq!(keys.authenticate(&token), Err(AuthError::BadSignature));
+            }
+        }
     }
 
     #[tokio::test]

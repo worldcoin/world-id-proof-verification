@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use api_types::{VerificationMsg, VerificationResult};
 use axum::extract::{FromRef, FromRequestParts};
@@ -11,15 +10,19 @@ use axum::http::{header::AUTHORIZATION, request::Parts, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use eyre::{bail, Context};
-use jsonwebtoken::{crypto, Algorithm, DecodingKey};
+use jwt_simple::{
+    prelude::{
+        Clock, Duration, ECDSAP256PublicKeyLike, ES256PublicKey, MLDSA65PublicKey,
+        MLDSAPublicKeyLike, NoCustomClaims, VerificationOptions,
+    },
+    JWTError,
+};
 use openssl::nid::Nid;
-use openssl::pkey::{KeyType, PKey, Public};
-use openssl::sign::Verifier;
+use openssl::pkey::{KeyType, PKey};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
-const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
 const LEEWAY_SECONDS: u64 = 60;
 
 #[derive(Deserialize)]
@@ -30,18 +33,22 @@ struct RawServiceKeys {
 }
 
 enum TrustedKey {
-    Es256(DecodingKey),
-    MlDsa65(PKey<Public>),
+    Es256(ES256PublicKey),
+    MlDsa65(MLDSA65PublicKey),
 }
 
 impl TrustedKey {
     fn from_pem(pem: &str) -> eyre::Result<Self> {
         let key = PKey::public_key_from_pem(pem.as_bytes())?;
         if key.is_a(KeyType::ML_DSA_65) {
-            return Ok(Self::MlDsa65(key));
+            return MLDSA65PublicKey::from_bytes(&key.raw_public_key()?)
+                .map(Self::MlDsa65)
+                .map_err(|_| eyre::eyre!("invalid ML-DSA-65 public key"));
         }
         if key.ec_key().ok().and_then(|ec| ec.group().curve_name()) == Some(Nid::X9_62_PRIME256V1) {
-            return Ok(Self::Es256(DecodingKey::from_ec_pem(pem.as_bytes())?));
+            return ES256PublicKey::from_pem(pem)
+                .map(Self::Es256)
+                .map_err(|_| eyre::eyre!("invalid P-256 public key"));
         }
         bail!("expected a P-256 or ML-DSA-65 public key")
     }
@@ -53,34 +60,41 @@ struct ServiceKeys {
 }
 
 impl ServiceKeys {
-    fn verify_signature(
-        &self,
-        alg: &str,
-        signing_input: &[u8],
-        signature: &str,
-    ) -> Result<(), AuthError> {
+    fn verify_token(&self, token: &str, alg: &str, sub: &str) -> Result<(), AuthError> {
+        let options = || {
+            Some(VerificationOptions {
+                required_subject: Some(sub.to_owned()),
+                time_tolerance: Some(Duration::from_secs(LEEWAY_SECONDS)),
+                ..Default::default()
+            })
+        };
         for key in std::iter::once(&self.current).chain(self.previous.iter()) {
-            let verified = match (alg, key) {
+            let result = match (alg, key) {
                 ("ES256", TrustedKey::Es256(key)) => {
-                    crypto::verify(signature, signing_input, key, Algorithm::ES256)
-                        .map_err(|_| AuthError::Malformed)?
+                    key.verify_token::<NoCustomClaims>(token, options())
                 }
                 ("ML-DSA-65", TrustedKey::MlDsa65(key)) => {
-                    let signature = data_encoding::BASE64URL_NOPAD
-                        .decode(signature.as_bytes())
-                        .map_err(|_| AuthError::Malformed)?;
-                    if signature.len() != ML_DSA_65_SIGNATURE_BYTES {
-                        return Err(AuthError::BadSignature);
-                    }
-                    Verifier::new_without_digest(key)
-                        .and_then(|mut verifier| verifier.verify_oneshot(&signature, signing_input))
-                        .map_err(|_| AuthError::ValidationFailed)?
+                    key.verify_token::<NoCustomClaims>(token, options())
                 }
                 _ => continue,
             };
-            if verified {
-                return Ok(());
-            }
+            let error = match result {
+                Ok(verified) => {
+                    // jwt-simple checks exp when present. Our callers must supply it.
+                    verified.expires_at.ok_or(AuthError::MissingOrInvalidExp)?;
+                    return Ok(());
+                }
+                Err(error) => error,
+            };
+            // Only a signature mismatch can be resolved by trying the other key.
+            return Err(match error.downcast_ref::<JWTError>() {
+                Some(JWTError::InvalidSignature) => continue,
+                Some(JWTError::TokenHasExpired) => AuthError::Expired,
+                Some(JWTError::TokenNotValidYet | JWTError::ClockDrift) => AuthError::NotYetValid,
+                Some(JWTError::InternalError(_)) => AuthError::ValidationFailed,
+                None if error.is::<serde_json::Error>() => AuthError::InvalidClaims,
+                _ => AuthError::Malformed,
+            });
         }
         Err(AuthError::BadSignature)
     }
@@ -136,7 +150,7 @@ impl AuthError {
             Self::BadAlg => "JWT algorithm is unsupported; expected ES256 or ML-DSA-65",
             Self::MissingSub => "JWT is missing the required sub claim",
             Self::InvalidClaims => {
-                "JWT claims must be an object with a string sub and a numeric nbf if present"
+                "JWT claims must be an object with a string sub and valid claim types"
             }
             Self::MissingOrInvalidExp => "JWT exp claim is missing or is not a valid numeric date",
             Self::UnknownSub => "JWT sub has no configured trusted public keys",
@@ -145,7 +159,7 @@ impl AuthError {
             }
             Self::Expired => "JWT has expired beyond the 60-second clock-skew allowance",
             Self::NotYetValid => {
-                "JWT nbf is in the future beyond the 60-second clock-skew allowance"
+                "JWT nbf or iat is in the future beyond the 60-second clock-skew allowance"
             }
             Self::ValidationFailed => "JWT validation failed with an unexpected validator error",
         }
@@ -180,8 +194,7 @@ impl JwtKeyStore {
     }
 
     pub fn authenticate(&self, token: &str) -> Result<String, AuthError> {
-        let (signing_input, encoded_signature) =
-            token.rsplit_once('.').ok_or(AuthError::Malformed)?;
+        let (signing_input, _) = token.rsplit_once('.').ok_or(AuthError::Malformed)?;
         let (header, payload) = signing_input.split_once('.').ok_or(AuthError::Malformed)?;
 
         let header = decode_json_segment(header)?;
@@ -211,22 +224,22 @@ impl JwtKeyStore {
             .ok_or(AuthError::InvalidClaims)?;
         let service_keys = self.keys.get(sub).ok_or(AuthError::UnknownSub)?;
 
-        service_keys.verify_signature(alg, signing_input.as_bytes(), encoded_signature)?;
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| AuthError::ValidationFailed)?
-            .as_secs();
-        let exp = claims
-            .get("exp")
-            .and_then(numeric_date)
-            .ok_or(AuthError::MissingOrInvalidExp)?;
-        if exp < now.saturating_sub(LEEWAY_SECONDS) {
-            return Err(AuthError::Expired);
+        match service_keys.verify_token(token, alg, sub) {
+            // Distinguish invalid expiration dates in rejection telemetry.
+            Err(AuthError::InvalidClaims) if claims.get("exp").and_then(numeric_date).is_none() => {
+                return Err(AuthError::MissingOrInvalidExp);
+            }
+            result => result?,
         }
-        if let Some(nbf) = claims.get("nbf") {
-            let nbf = numeric_date(nbf).ok_or(AuthError::InvalidClaims)?;
-            if nbf > now.saturating_add(LEEWAY_SECONDS) {
+
+        // jwt-simple truncates floats and saturates out-of-range values. Keep
+        // fractional dates within bounds and preserve the original nbf rounding.
+        if let Some(exp) = claims.get("exp").filter(|v| v.is_f64()) {
+            numeric_date(exp).ok_or(AuthError::MissingOrInvalidExp)?;
+        }
+        if let Some(nbf) = claims.get("nbf").filter(|v| v.is_f64()) {
+            let seconds = numeric_date(nbf).ok_or(AuthError::InvalidClaims)?;
+            if seconds > Clock::now_since_epoch().as_secs() + LEEWAY_SECONDS {
                 return Err(AuthError::NotYetValid);
             }
         }
@@ -244,7 +257,6 @@ fn decode_json_segment(segment: &str) -> Result<Value, AuthError> {
 fn numeric_date(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| {
         let seconds = value.as_f64()?;
-        // Match the existing rounding for fractional NumericDates.
         (seconds >= 0.0 && seconds < u64::MAX as f64).then(|| seconds.round() as u64)
     })
 }

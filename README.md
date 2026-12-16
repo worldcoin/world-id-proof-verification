@@ -60,10 +60,13 @@ The accepted public keys are configured in `JWT_TRUSTED_KEYS`.
 - **Transport.** `Authorization: Bearer <jwt>`.
 - **Algorithm.** The JWS protected header must specify `ES256` (P-256) or
   `ML-DSA-65` (RFC 9964). No `kid` is required.
-- **Claims.** `sub` (the calling service's name, required) and `exp` (required);
-  `nbf` is optional and must be a numeric date when present. The time checks
-  allow 60 seconds of clock skew. Additional claims, including `iss` and `aud`,
-  are ignored.
+- **Claims.** The verifier requires `sub` (the calling service's name) and
+  `exp`. It checks `nbf` and `iat` when present and allows 60 seconds of clock
+  skew. The verifier accepts any well-formed `iss` and `aud` values.
+- **Validation.** The service uses `jwt-simple` with its `pure-rust` feature
+  for bearer signatures and claims. If present, `typ` must be `JWT` or end
+  in `+JWT` (case-insensitive). Critical extensions and unencoded payloads
+  are unsupported.
 - **Identity binding.** `JWT_TRUSTED_KEYS` maps each service name to its
   SPKI public keys. A signature must verify with a key matching both the
   token's `sub` and its `alg`. The verifier determines each key's algorithm at startup.

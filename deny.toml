@@ -14,7 +14,7 @@ ignore = [
     # Static exposure review and removal conditions are mirrored in .cargo/audit.toml.
     # Review by 2027-01-03: https://linear.app/worldcoin/issue/POP-4487
     # Expires 2027-01-04, enforced by CI's waiver check.
-    { id = "RUSTSEC-2026-0387", reason = "No current service calls to affected RustCrypto secret-scalar helpers; ownership/Semaphore use Arkworks, JWT verification uses ring, and the KMS client uses patched p256 0.14. Remove after upstream Alloy/world-id-primitives migrations; reassess if usage changes. Tracked in POP-4487." },
+    { id = "RUSTSEC-2026-0387", reason = "No current service calls to affected RustCrypto secret-scalar helpers; ownership/Semaphore use Arkworks, web-challenge JWT verification uses ring, and bearer ES256 verification and KMS signature parsing use p256 0.14 with patched crypto-bigint 0.7.12. Bearer ML-DSA-65 verification uses ml-dsa 0.1.3. Remove after upstream Alloy/world-id-primitives migrations; reassess if usage changes. Tracked in POP-4487." },
     # Maintenance notices only; no patched versions. Context is mirrored in .cargo/audit.toml.
     # Review by 2027-01-03; expires 2027-01-04, enforced by CI's waiver check.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but is used for runtime RFC3339 freshness checks and shared API timestamps. Temporarily retain in release PR #15; remove after migrating workspace-direct usage to a maintained alternative with timestamp serialization and freshness compatibility checks." },
