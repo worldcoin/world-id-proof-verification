@@ -13,7 +13,7 @@ use openssl::{
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
     nid::Nid,
-    pkey::{PKey, Private},
+    pkey::{KeyType, PKey, Private},
     sign::Signer,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -411,61 +411,45 @@ pub async fn body_json<T: DeserializeOwned>(resp: Response) -> T {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-// JWT auth fixtures. ES256 keypairs are generated at first use, never committed
-// (a private key in the repo trips secret scanning). `test-service` gets a
-// current + previous key; `service-b` a current key only; `attacker` is trusted
-// by nothing.
-
-pub const TEST_SVC: &str = "test-service";
-pub const TEST_SVC_B: &str = "service-b";
-
-struct TestKeypair {
-    private_pem: String,
-    public_pem: String,
-}
-
 pub fn generate_p256_key() -> PKey<Private> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     let ec = EcKey::generate(&group).unwrap();
     PKey::from_ec_key(ec).unwrap()
 }
 
-fn generate_keypair() -> TestKeypair {
-    let pkey = generate_p256_key();
-    TestKeypair {
-        private_pem: String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap(),
-        public_pem: String::from_utf8(pkey.public_key_to_pem().unwrap()).unwrap(),
-    }
-}
+// Separate ML-DSA-65 keypairs for the two trusted JWT subjects and an untrusted signer.
+pub const TEST_SVC: &str = "test-service";
+pub const TEST_SVC_B: &str = "service-b";
 
 struct TestKeys {
-    svc_a_current: TestKeypair,
-    svc_a_previous: TestKeypair,
-    svc_b_current: TestKeypair,
-    attacker: TestKeypair,
+    svc_a_current: PKey<Private>,
+    svc_b_current: PKey<Private>,
+    attacker: PKey<Private>,
 }
 
 fn keys() -> &'static TestKeys {
     static KEYS: OnceLock<TestKeys> = OnceLock::new();
+    let generate = |seed| {
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+            .expect("valid ML-DSA-65 test seed")
+    };
     KEYS.get_or_init(|| TestKeys {
-        svc_a_current: generate_keypair(),
-        svc_a_previous: generate_keypair(),
-        svc_b_current: generate_keypair(),
-        attacker: generate_keypair(),
+        svc_a_current: generate(1),
+        svc_b_current: generate(2),
+        attacker: generate(3),
     })
 }
 
-pub fn svc_a_current_priv() -> &'static str {
-    &keys().svc_a_current.private_pem
+pub fn svc_a_current_priv() -> &'static PKey<Private> {
+    &keys().svc_a_current
 }
-pub fn svc_a_previous_priv() -> &'static str {
-    &keys().svc_a_previous.private_pem
+
+pub fn svc_b_current_priv() -> &'static PKey<Private> {
+    &keys().svc_b_current
 }
-pub fn svc_b_current_priv() -> &'static str {
-    &keys().svc_b_current.private_pem
-}
-pub fn attacker_priv() -> &'static str {
-    &keys().attacker.private_pem
+
+pub fn attacker_priv() -> &'static PKey<Private> {
+    &keys().attacker
 }
 
 #[derive(Serialize)]
@@ -477,43 +461,46 @@ struct TestClaims {
 }
 
 pub fn test_jwt_trusted_keys_json() -> String {
-    let k = keys();
-    let mut map = serde_json::Map::new();
-    map.insert(
-        TEST_SVC.to_string(),
-        serde_json::json!({
-            "current": k.svc_a_current.public_pem,
-            "previous": k.svc_a_previous.public_pem,
-        }),
-    );
-    map.insert(
-        TEST_SVC_B.to_string(),
-        serde_json::json!({ "current": k.svc_b_current.public_pem }),
-    );
-    serde_json::Value::Object(map).to_string()
+    let public_pem =
+        |key: &PKey<Private>| String::from_utf8(key.public_key_to_pem().unwrap()).unwrap();
+    serde_json::json!({
+        TEST_SVC: { "current": public_pem(svc_a_current_priv()) },
+        TEST_SVC_B: { "current": public_pem(svc_b_current_priv()) },
+    })
+    .to_string()
 }
 
 pub fn test_jwt_keys() -> Arc<JwtKeyStore> {
     Arc::new(JwtKeyStore::from_json(&test_jwt_trusted_keys_json()).expect("valid test key config"))
 }
 
-/// Signs an ES256 token for `sub`; `exp_offset`/`nbf_offset` are seconds from now
+/// Signs an ML-DSA-65 token for `sub`; `exp_offset`/`nbf_offset` are seconds from now
 /// (negative = past).
-pub fn sign_token(sub: &str, priv_pem: &str, exp_offset: i64, nbf_offset: Option<i64>) -> String {
+pub fn sign_token(
+    sub: &str,
+    key: &PKey<Private>,
+    exp_offset: i64,
+    nbf_offset: Option<i64>,
+) -> String {
     let now = chrono::Utc::now().timestamp();
     let claims = TestClaims {
         sub: sub.to_string(),
         exp: (now + exp_offset).max(0) as usize,
         nbf: nbf_offset.map(|o| (now + o).max(0) as usize),
     };
-    let key =
-        jsonwebtoken::EncodingKey::from_ec_pem(priv_pem.as_bytes()).expect("valid EC private key");
-    jsonwebtoken::encode(
-        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256),
-        &claims,
-        &key,
-    )
-    .expect("token encodes")
+    sign_token_claims(&claims, key)
+}
+
+pub fn sign_token_claims(claims: &impl Serialize, key: &PKey<Private>) -> String {
+    let base64 = data_encoding::BASE64URL_NOPAD;
+    let header = base64.encode(br#"{"alg":"ML-DSA-65","typ":"JWT"}"#);
+    let payload = base64.encode(&serde_json::to_vec(claims).unwrap());
+    let signing_input = format!("{header}.{payload}");
+    let signature = Signer::new_without_digest(key)
+        .unwrap()
+        .sign_oneshot_to_vec(signing_input.as_bytes())
+        .unwrap();
+    format!("{signing_input}.{}", base64.encode(&signature))
 }
 
 pub fn valid_bearer() -> String {

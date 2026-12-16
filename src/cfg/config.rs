@@ -177,8 +177,8 @@ pub struct Config {
     /// Per-request deadline for the gateway call, as a humantime string (e.g. "2s", "500ms").
     #[arg(long, env, value_parser = humantime::parse_duration, default_value = "2s")]
     pub gateway_timeout: Duration,
-    /// Trusted ES256 public keys for backend callers of the ownership verification
-    /// routes, as JSON `{"svc":{"current":"<PEM SPKI>","previous"?:"<PEM SPKI>"}}`.
+    /// Trusted ML-DSA-65 public keys for backend callers of the ownership verification
+    /// routes, as JSON `{"svc":{"current":"<PEM SPKI>"}}`.
     /// Required and validated at startup.
     #[arg(long, env)]
     pub jwt_trusted_keys: String,

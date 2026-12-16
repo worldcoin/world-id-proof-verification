@@ -123,7 +123,7 @@ impl FromRef<AppState> for OwnershipVerificationState {
 ///
 /// * `POST /api/v1/verify` — verify a Semaphore inclusion proof against a challenge.
 /// * `POST /api/v4/verify` — verify a 4.x ownership proof against a single-use
-///   challenge. Requires a valid `Authorization: Bearer` ES256 JWT.
+///   challenge. Requires a valid `Authorization: Bearer` ML-DSA-65 JWT.
 /// * `POST /api/v4/zkp/challenge/{challenge_type}` — issue a single-use native challenge.
 /// * `POST /api/v1/gen` — optional, registered only when `enable_proof_gen_endpoint`.
 ///

@@ -10,7 +10,8 @@ mod verify_auth_endpoint {
     use axum::response::Response;
     use chrono::Utc;
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-    use serde::Serialize;
+    use openssl::pkey::{PKey, Private};
+    use serde_json::json;
     use world_id_primitives::FieldElement;
     use world_id_proof::WhirR1CSProof;
     use world_id_proof_verification::{
@@ -22,9 +23,10 @@ mod verify_auth_endpoint {
     };
 
     use crate::tests::support::{
-        attacker_priv, body_json, deps_with, encode_proof, get, mock_deps, post_empty, post_json,
-        post_json_authed, sign_token, svc_a_current_priv, svc_a_previous_priv, svc_b_current_priv,
-        test_config, valid_bearer, MockNonceStore, RootVerdict, TEST_SVC, TEST_SVC_B,
+        attacker_priv, body_json, deps_with, encode_proof, generate_p256_key, get, mock_deps,
+        post_empty, post_json, post_json_authed, sign_token, sign_token_claims, svc_a_current_priv,
+        svc_b_current_priv, test_config, valid_bearer, MockNonceStore, RootVerdict, TEST_SVC,
+        TEST_SVC_B,
     };
 
     const VERIFY: &str = "/api/v4/verify";
@@ -54,8 +56,8 @@ mod verify_auth_endpoint {
         body["msg"].as_str().unwrap_or_default().to_string()
     }
 
-    fn bearer(sub: &str, priv_pem: &str) -> String {
-        format!("Bearer {}", sign_token(sub, priv_pem, 3600, None))
+    fn bearer(sub: &str, key: &PKey<Private>) -> String {
+        format!("Bearer {}", sign_token(sub, key, 3600, None))
     }
 
     #[tokio::test]
@@ -91,20 +93,13 @@ mod verify_auth_endpoint {
     }
 
     #[tokio::test]
-    async fn wrong_algorithm_is_unauthorized() {
-        #[derive(Serialize)]
-        struct C {
-            sub: String,
-            exp: usize,
-        }
-        let claims = C {
-            sub: TEST_SVC.to_string(),
-            exp: (Utc::now().timestamp() + 3600) as usize,
-        };
+    async fn es256_bearer_token_is_unauthorized() {
+        let claims = json!({"sub": TEST_SVC, "exp": Utc::now().timestamp() + 3600});
+        let p256 = generate_p256_key().private_key_to_pem_pkcs8().unwrap();
         let token = encode(
-            &Header::new(Algorithm::HS256),
+            &Header::new(Algorithm::ES256),
             &claims,
-            &EncodingKey::from_secret(b"shared-secret"),
+            &EncodingKey::from_ec_pem(&p256).unwrap(),
         )
         .unwrap();
         let resp =
@@ -195,9 +190,12 @@ mod verify_auth_endpoint {
     }
 
     #[tokio::test]
-    async fn previous_key_token_passes_auth() {
-        let token = bearer(TEST_SVC, svc_a_previous_priv());
-        let resp = post_json_authed(app(), VERIFY, &sample_request(), &token).await;
+    async fn fractional_numeric_dates_within_clock_skew_pass_auth() {
+        let now = Utc::now().timestamp() as f64;
+        let claims = json!({"sub": TEST_SVC, "exp": now + 3600.25, "nbf": now + 30.25});
+        let token = sign_token_claims(&claims, svc_a_current_priv());
+        let resp =
+            post_json_authed(app(), VERIFY, &sample_request(), &format!("Bearer {token}")).await;
         assert_eq!(msg_of(resp).await, "proof_rejected");
     }
 

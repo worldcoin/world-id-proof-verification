@@ -1,7 +1,9 @@
 # Proof verification client
 
-`Client::verify()` uses its service JWT provider. `Client::challenge()` instead
-requires an integrity token and matching request signer on every call:
+`Client::verify()` uses its service JWT provider. Configure `JwtAuthProvider`
+with an AWS KMS `ML_DSA_65` key for ML-DSA-65 bearer JWTs.
+`Client::challenge()` requires an integrity token and matching request signer on
+every call.
 
 ```rust,ignore
 let client = Client::new(config, service_jwt_provider)?;

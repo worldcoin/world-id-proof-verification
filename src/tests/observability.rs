@@ -17,8 +17,8 @@ use world_id_proof_verification::app::create_app;
 use world_id_proof_verification::models::challenge_model::{ChallengeType, NonceObject};
 
 use super::support::{
-    attacker_priv, body_json, deps_with, encode_proof, mock_deps, sign_token, svc_a_current_priv,
-    svc_a_previous_priv, test_config, valid_bearer, MockNonceStore, RootVerdict, TEST_SVC,
+    attacker_priv, body_json, deps_with, encode_proof, mock_deps, sign_token, sign_token_claims,
+    svc_a_current_priv, test_config, valid_bearer, MockNonceStore, RootVerdict, TEST_SVC,
 };
 
 #[derive(Clone, Default)]
@@ -220,25 +220,20 @@ async fn auth_failure_is_visible_at_info_and_correlated_without_secrets() {
 }
 
 #[tokio::test]
-async fn auth_rejection_reasons_survive_key_rotation_and_reach_outcome_logs() {
-    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+async fn auth_rejection_reasons_reach_outcome_logs() {
     use serde_json::json;
 
-    let sign = |claims: Value, key: &str| {
+    let sign = |claims: Value| {
         format!(
             "Bearer {}",
-            encode(
-                &Header::new(Algorithm::ES256),
-                &claims,
-                &EncodingKey::from_ec_pem(key.as_bytes()).unwrap()
-            )
-            .unwrap()
+            sign_token_claims(&claims, svc_a_current_priv())
         )
     };
     let bearer = |sub, key, exp, nbf| format!("Bearer {}", sign_token(sub, key, exp, nbf));
-    let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"ES256"}"#);
+    let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"ML-DSA-65"}"#);
     let bad_json = data_encoding::BASE64URL_NOPAD.encode(b"{secret-payload-marker");
     let unsigned_header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"none"}"#);
+    let es256_header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"ES256"}"#);
     let cases = [
         (None, "missing_token"),
         (Some("Bearer   ".into()), "missing_token"),
@@ -249,31 +244,27 @@ async fn auth_rejection_reasons_survive_key_rotation_and_reach_outcome_logs() {
             "malformed",
         ),
         (Some(format!("Bearer {unsigned_header}.e30.")), "bad_alg"),
+        (Some(format!("Bearer {es256_header}.e30.")), "bad_alg"),
+        (Some(sign(json!({"exp": 9999999999u64}))), "missing_sub"),
         (
-            Some(sign(json!({"exp": 9999999999u64}), svc_a_current_priv())),
-            "missing_sub",
-        ),
-        (
-            Some(sign(
-                json!({"sub": 123, "exp": 9999999999u64}),
-                svc_a_current_priv(),
-            )),
+            Some(sign(json!({"sub": 123, "exp": 9999999999u64}))),
             "invalid_claims",
         ),
         (
-            Some(sign(json!({"sub": TEST_SVC}), svc_a_current_priv())),
+            Some(sign(json!({"sub": TEST_SVC}))),
             "missing_or_invalid_exp",
         ),
         (
-            Some(sign(json!({"sub": TEST_SVC}), svc_a_previous_priv())),
+            Some(sign(json!({"sub": TEST_SVC, "exp": "secret-exp-marker"}))),
             "missing_or_invalid_exp",
         ),
         (
-            Some(sign(
-                json!({"sub": TEST_SVC, "exp": "secret-exp-marker"}),
-                svc_a_current_priv(),
-            )),
-            "missing_or_invalid_exp",
+            Some(sign(json!({
+                "sub": TEST_SVC,
+                "exp": 9999999999u64,
+                "nbf": "secret-nbf-marker"
+            }))),
+            "invalid_claims",
         ),
         (
             Some(bearer(
@@ -290,10 +281,6 @@ async fn auth_rejection_reasons_survive_key_rotation_and_reach_outcome_logs() {
         ),
         (
             Some(bearer(TEST_SVC, svc_a_current_priv(), -120, None)),
-            "expired",
-        ),
-        (
-            Some(bearer(TEST_SVC, svc_a_previous_priv(), -120, None)),
             "expired",
         ),
         (
@@ -372,43 +359,37 @@ async fn proof_rejection_401_explicitly_records_successful_authentication() {
         },
         merkle_root: FieldElement::from(42u64),
     });
-    // Both configured keys must authenticate and reach the missing-nonce rejection.
-    for key in [svc_a_current_priv(), svc_a_previous_priv()] {
-        let buffer = LogBuffer::default();
-        let request = Request::post("/api/v4/verify")
-            .header(
-                "authorization",
-                format!("Bearer {}", sign_token(TEST_SVC, key, 3600, None)),
-            )
-            .header("content-type", "application/json")
-            .body(Body::from(
-                serde_json::to_vec(&OwnershipVerificationRequest {
-                    challenge_id: uuid::Uuid::new_v4(),
-                    credential_sub: FieldElement::from(7u64).to_string(),
-                    proof: proof.clone(),
-                })
-                .unwrap(),
-            ))
-            .unwrap();
-        let response = create_app(test_config(), mock_deps())
-            .oneshot(request)
-            .with_subscriber(buffer.subscriber())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(body_json::<Value>(response).await["msg"], "proof_rejected");
-        let logs = buffer.logs();
-        let completion = logs
-            .iter()
-            .find(|log| log["stage"] == "http_response")
-            .unwrap();
-        assert_eq!(completion["auth.outcome"], "accepted");
-        assert_eq!(completion["http.status_code"], 401);
-        assert!(completion.get("auth.error_kind").is_none());
-        assert!(!logs
-            .iter()
-            .any(|log| log["event"] == "authentication_rejected"));
-    }
+    let buffer = LogBuffer::default();
+    let request = Request::post("/api/v4/verify")
+        .header("authorization", valid_bearer())
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&OwnershipVerificationRequest {
+                challenge_id: uuid::Uuid::new_v4(),
+                credential_sub: FieldElement::from(7u64).to_string(),
+                proof,
+            })
+            .unwrap(),
+        ))
+        .unwrap();
+    let response = create_app(test_config(), mock_deps())
+        .oneshot(request)
+        .with_subscriber(buffer.subscriber())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json::<Value>(response).await["msg"], "proof_rejected");
+    let logs = buffer.logs();
+    let completion = logs
+        .iter()
+        .find(|log| log["stage"] == "http_response")
+        .unwrap();
+    assert_eq!(completion["auth.outcome"], "accepted");
+    assert_eq!(completion["http.status_code"], 401);
+    assert!(completion.get("auth.error_kind").is_none());
+    assert!(!logs
+        .iter()
+        .any(|log| log["event"] == "authentication_rejected"));
 }
 
 #[tokio::test]
