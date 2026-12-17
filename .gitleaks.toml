@@ -20,3 +20,12 @@ paths = [
 regexes = [
   '''d4f1c433-217a-434e-b044-2ca9c267591d''',
 ]
+
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+description = "The public JWT trust revision triggers a pod rollout and contains no credentials."
+condition = "AND"
+paths = ['''^deploy/prod/orb-prod-v2-eu-central-1/values-world-id-proof-verification(-web)?\.yaml$''']
+regexTarget = "line"
+regexes = ['''(?m)^  jwt-trusted-keys-revision: "signup-ml-dsa-65"$''']
