@@ -1,6 +1,8 @@
 image: "ghcr.io/worldcoin/world-id-proof-verification:v1.2.0@sha256:75835adb4a3e59e1701076a5aef323f82170f5bfce508b74edc512711040ee8f"
 
 replicaCount: 6
+podAnnotations:
+  jwt-trusted-keys-revision: "signup-ml-dsa-65"
 strategy:
   force: true
   rollingUpdate:
