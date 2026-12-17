@@ -16,6 +16,8 @@ env:
 jobs:
   build-test:
     name: Build and test
+    needs: secret-scan
+    if: needs.secret-scan.outputs.deploy_only != 'true'
     runs-on:
       group: arc-public-xlarge-amd64-runner
 
@@ -239,6 +241,8 @@ jobs:
   secret-scan:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
+    outputs:
+      deploy_only: ${{ steps.changes.outputs.deploy_only }}
 
     steps:
       # Full history so the commit range below resolves on both events.
@@ -247,6 +251,22 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      # Reuse the full checkout to compare the entire PR or push.
+      - name: Check for deploy-only changes
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            range="${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
+          elif git cat-file -e "${{ github.event.before }}"; then
+            range="${{ github.event.before }}..${{ github.sha }}"
+          else
+            echo "No previous commit available. Running build and test."
+            exit 0
+          fi
+          if git diff --quiet "$range" -- ':(exclude)deploy/**' && ! git diff --quiet "$range"; then
+            echo "deploy_only=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # Download the official gitleaks release binary pinned to a
       # version and verify its sha256 before use.

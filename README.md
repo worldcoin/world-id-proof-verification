@@ -342,7 +342,8 @@ this repository. After the existing CI checks pass, **Build PR image for stage
 (manual approval)** waits for approval of the `stage-manual` environment.
 In the PR's **CI** run, choose **Review deployments**, select `stage-manual`,
 and approve when ready to test. No workflow inputs or merge to `main` are needed.
-Fork PRs cannot publish images or push pins.
+Fork PRs cannot publish images or push pins. Changes confined to `deploy/`
+skip **Build and test** and the dependent stage image build and pin jobs.
 
 Configure `stage-manual` under **Settings > Environments** with the six
 users in `.github/CODEOWNERS` as required reviewers, self-review allowed,
