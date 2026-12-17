@@ -26,20 +26,20 @@ omit it; unrecognized path values are never logged.
 |---|---|
 | `missing_token` | No Authorization header or an empty bearer token. |
 | `bad_scheme` | Invalid Authorization header format or a scheme other than Bearer. |
-| `malformed` | Invalid JWT structure, base64, or JSON. |
-| `bad_alg` | Unsupported algorithm, including `none`; ES256 is required. |
+| `malformed` | Invalid JWT structure, base64url, JSON, or unsupported JOSE extensions. |
+| `bad_alg` | Unsupported algorithm. Bearer JWTs require ES256 or ML-DSA-65. |
 | `missing_sub` | Required `sub` claim is absent. |
-| `invalid_claims` | Claims are not an object, or `sub` is not a string. |
+| `invalid_claims` | Claims must form a JSON object with a string `sub` and valid registered claim types. |
 | `missing_or_invalid_exp` | `exp` is absent or cannot be parsed as a numeric date. |
 | `unknown_sub` | No trusted keys are configured for the claimed service. |
-| `bad_signature` | Neither configured key verifies the signature for that service. |
+| `bad_signature` | The signature has the wrong length or fails to match a key configured for the service and algorithm. |
 | `expired` | Token expired beyond the 60-second leeway. |
-| `not_yet_valid` | `nbf` is more than 60 seconds in the future. |
+| `not_yet_valid` | `nbf` or `iat` is more than 60 seconds in the future. |
 | `validation_failed` | Unexpected validator error; not classified as a signature mismatch. |
 
 The reason describes the first failed check, not every defect in a token. A
 malformed payload is distinguished from a missing subject; a claim validation
-failure after a matching key is preserved during key rotation. Tokens, headers,
+failure is logged after the signature verifies. Tokens, headers,
 raw claims, and unverified caller names are never included in these auth logs.
 
 Datadog queries:

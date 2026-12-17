@@ -28,8 +28,8 @@ use world_id_proof_verification::{
 
 use crate::tests::support::{
     body_json, create_web_app, deps_with_verifier, encode_proof, generate_p256_key, mock_deps,
-    post_empty, post_json_authed, post_raw_authed, sign_token, svc_a_current_priv, test_config,
-    valid_bearer, RootVerdict, TestWebChallengeSigner,
+    post_empty, post_json_authed, post_raw_authed, sign_token, svc_a_current_priv,
+    svc_a_previous_priv, test_config, valid_bearer, RootVerdict, TestWebChallengeSigner, TEST_SVC,
 };
 
 const VERIFY_PATH: &str = "/api/v4/web/verify";
@@ -216,8 +216,14 @@ async fn web_verify_requires_a_configured_service_before_parsing_the_body() {
         json!({ "msg": "unauthorized" })
     );
 
-    let response = post_raw_authed(app, VERIFY_PATH, b"{".to_vec(), &valid_bearer()).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let legacy = format!(
+        "Bearer {}",
+        sign_token(TEST_SVC, svc_a_previous_priv(), 3600, None)
+    );
+    for bearer in [valid_bearer(), legacy] {
+        let response = post_raw_authed(app.clone(), VERIFY_PATH, b"{".to_vec(), &bearer).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
     assert!(store.claims.lock().unwrap().is_empty());
 }
 

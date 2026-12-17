@@ -9,8 +9,9 @@ ignore = [
     # elliptic-curve 0.13.8 by Alloy/k256 and world-id-primitives/p256 0.13.
     # Source review (2026-10-30) found no current service calls to the affected
     # RustCrypto signer/AAT helpers. Ownership/Semaphore crypto uses Arkworks;
-    # HTTP JWT verification uses ring. The client signs in KMS and now parses
-    # signatures with p256 0.14 / patched crypto-bigint 0.7.10.
+    # web-challenge JWT verification uses ring. Bearer ES256 verification and
+    # KMS signature parsing use p256 0.14 with patched crypto-bigint 0.7.12.
+    # Bearer ML-DSA-65 verification uses ml-dsa 0.1.3.
     # Review by 2027-01-03; expires 2027-01-04, enforced by CI's waiver check.
     # Follow-up: https://linear.app/worldcoin/issue/POP-4487
     # Remove when upstream migrations eliminate affected crypto-bigint versions.

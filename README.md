@@ -20,7 +20,7 @@ The default deployment mode is `DEPLOYMENT_TYPE=native`.
 |---|---|---|
 | `POST` | `/api/v1/verify` | Verify a Semaphore inclusion proof against a challenge timestamp. |
 | `POST` | `/api/v4/zkp/challenge/{challenge_type}` | Issue a Redis-backed challenge for `enrollment` or `teedi_migration`. See [challenge request signing](#challenge-request-signing). |
-| `POST` | `/api/v4/verify` | Verify a v4 ownership proof using a challenge UUID. Requires an [ES256 service JWT](#authentication). |
+| `POST` | `/api/v4/verify` | Verify a v4 ownership proof using a challenge UUID. Requires a [service JWT](#authentication). |
 | `POST` | `/api/v1/gen` | Generate a test proof when `ENABLE_PROOF_GEN_ENDPOINT=true`. |
 
 ### Semaphore verification
@@ -54,22 +54,28 @@ gets a coarse `400`; an oversized body or proof component gets `413`.
 
 ### Authentication
 
-Backend callers of the v4 verification endpoints authenticate with an ES256
-service JWT. The accepted public keys are configured in `JWT_TRUSTED_KEYS`.
+Backend callers of the v4 verification endpoints authenticate with a service JWT.
+The accepted public keys are configured in `JWT_TRUSTED_KEYS`.
 
 - **Transport.** `Authorization: Bearer <jwt>`.
-- **Algorithm.** ES256 (ECDSA P-256) only; any other `alg` (including `none`) is rejected.
-- **Claims.** `sub` (the calling service's name, required) and `exp` (required);
-  `nbf` is honoured when present. A small clock-skew leeway is allowed on the
-  time-based claims. Issuer/audience are not checked — identity is bound by key.
-- **Identity binding.** `JWT_TRUSTED_KEYS` maps each service name to its public
-  key(s). A token is accepted only if its signature verifies against the key
-  registered for **its own** `sub`, so one trusted caller cannot impersonate
-  another.
-- **Key rotation.** Each service may configure a `current` and an optional
-  `previous` key; both are accepted, giving a zero-downtime overlap window.
-  Rotate by promoting `current`→`previous`, setting the new `current`, and
-  redeploying; drop `previous` once every caller has switched.
+- **Algorithm.** The JWS protected header must specify `ES256` (P-256) or
+  `ML-DSA-65` (RFC 9964). No `kid` is required.
+- **Claims.** The verifier requires `sub` (the calling service's name) and
+  `exp`. It checks `nbf` and `iat` when present and allows 60 seconds of clock
+  skew. The verifier accepts any well-formed `iss` and `aud` values.
+- **Validation.** The service uses `jwt-simple` with its `pure-rust` feature
+  for bearer signatures and claims. If present, `typ` must be `JWT`,
+  `application/jwt`, or a value ending in `+JWT` (case-insensitive).
+  Critical extensions and unencoded payloads are unsupported.
+- **Identity binding.** `JWT_TRUSTED_KEYS` maps each service name to its
+  SPKI public keys. A signature must verify with a key matching both the
+  token's `sub` and its `alg`. The verifier determines each key's algorithm at startup.
+- **Key rotation.** The required `current` and optional `previous` keys may
+  use the same or different algorithms. Deploy the compatible verifier with
+  existing keys first. Then load both keys on every affected replica before
+  switching the caller's signing key and algorithm. To roll back, switch the
+  caller back while both keys are trusted. Remove the old key after its last
+  token expires, including the clock-skew allowance.
 - **Rejection.** Missing, malformed, wrong-algorithm, unknown-`sub`,
   wrong-signature, expired, or not-yet-valid tokens all get a coarse `401`
   (`{"msg":"unauthorized"}`) that never discloses which check failed; the failure
@@ -150,7 +156,7 @@ unset to serve the endpoint without CORS. This setting applies only in web mode.
 
 ### Web ownership verification
 
-`POST /api/v4/web/verify` requires an ES256 JWT whose `sub` is configured in the web
+`POST /api/v4/web/verify` requires a service JWT whose `sub` is configured in the web
 deployment's `JWT_TRUSTED_KEYS` and whose signature matches a
 [trusted key for that subject](#authentication).
 The JSON request carries `challenge_token` verbatim, `credential_sub` as
@@ -273,7 +279,7 @@ Configuration is read from CLI flags or environment variables (see `src/cfg/conf
 | `REDIS_COMMAND_TIMEOUT_MS`   | `2000`        | Per-command (and connect) Redis deadline, in ms. Bounds how long a slow/unreachable Redis blocks a request before it **fails closed**. |
 | `GATEWAY_URL`                | — (required)  | Base URL of the World ID gateway exposing `GET /is-valid-root`. **No default** — the service refuses to start if unset. Must point at a real gateway, not this service's own bind port (`8080`). |
 | `GATEWAY_TIMEOUT`            | `2s`          | Per-request deadline for the gateway call (humantime, e.g. `2s`, `500ms`). |
-| `JWT_TRUSTED_KEYS`           | — (required)  | Trusted ES256 public keys for backend callers of the ownership verification routes. Maps each service name (`sub`) to `{"current": "<PEM SPKI>", "previous"?: "<PEM SPKI>"}` in JSON. Validated at startup. See [Authentication](#authentication). |
+| `JWT_TRUSTED_KEYS`           | — (required)  | Trusted P-256 or ML-DSA-65 keys for backend callers of the ownership verification routes. Maps each service name (`sub`) to `{"current": "<PEM SPKI>", "previous"?: "<PEM SPKI>"}` in JSON. Validated at startup. See [Authentication](#authentication). |
 
 A Datadog agent is expected at `DD_AGENT_HOST` for telemetry export.
 

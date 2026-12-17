@@ -1,6 +1,6 @@
 //! Short-lived JWTs signed by AWS KMS for service-to-service authentication.
 //!
-//! Uses ES256 via `ECDSA_SHA_256` with a five-minute token lifetime.
+//! Supports ES256 and ML-DSA-65 with a five-minute token lifetime.
 
 use std::{
     sync::Arc,
@@ -17,11 +17,11 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 const TOKEN_LIFETIME: Duration = Duration::from_secs(5 * 60);
+const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 /// Re-sign this long before `exp` so the server still accepts the token.
 const REFRESH_SKEW: Duration = Duration::from_secs(30);
 /// Bounds a KMS `Sign`, including retries. `token` holds the cache mutex across
-/// that call, so the client passed to [`JwtAuthProvider::new`] is rebuilt with
-/// this operation timeout.
+/// that call, so the KMS client is rebuilt with this operation timeout.
 const SIGN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[async_trait]
@@ -43,9 +43,35 @@ pub enum AuthError {
     InvalidDer,
 }
 
+#[derive(Clone, Copy)]
+enum JwtAlgorithm {
+    Es256,
+    MlDsa65,
+}
+
+impl JwtAlgorithm {
+    fn jose_name(self) -> &'static str {
+        match self {
+            Self::Es256 => "ES256",
+            Self::MlDsa65 => "ML-DSA-65",
+        }
+    }
+
+    fn kms_algorithm(self) -> SigningAlgorithmSpec {
+        match self {
+            Self::Es256 => SigningAlgorithmSpec::EcdsaSha256,
+            Self::MlDsa65 => SigningAlgorithmSpec::MlDsaShake256,
+        }
+    }
+}
+
 #[async_trait]
 trait JwtSigner: Send + Sync {
-    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, AuthError>;
+    async fn sign(
+        &self,
+        algorithm: JwtAlgorithm,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, AuthError>;
 }
 
 struct KmsSigner {
@@ -55,14 +81,18 @@ struct KmsSigner {
 
 #[async_trait]
 impl JwtSigner for KmsSigner {
-    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, AuthError> {
+    async fn sign(
+        &self,
+        algorithm: JwtAlgorithm,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, AuthError> {
         let output = self
             .client
             .sign()
             .key_id(&self.key_id)
             .message(Blob::new(signing_input))
             .message_type(MessageType::Raw)
-            .signing_algorithm(SigningAlgorithmSpec::EcdsaSha256)
+            .signing_algorithm(algorithm.kms_algorithm())
             .send()
             .await
             .map_err(|error| AuthError::KmsSign(error.to_string()))?;
@@ -79,22 +109,42 @@ struct CachedToken {
     refresh_at: SystemTime,
 }
 
-/// Issues ES256 JWTs with `sub` and `exp`, signed by KMS.
+/// Issues KMS-signed JWTs with `sub` and `exp` using one signing key.
 ///
 /// A token is reused until [`REFRESH_SKEW`] before its `exp`, so a burst of
 /// verify calls shares one KMS signature.
 pub struct JwtAuthProvider {
     signer: Arc<dyn JwtSigner>,
+    algorithm: JwtAlgorithm,
     subject: String,
     lifetime: Duration,
     cache: Mutex<Option<CachedToken>>,
 }
 
 impl JwtAuthProvider {
+    /// Issues ES256 bearer JWTs using an AWS KMS `ECC_NIST_P256` key.
     pub fn new(
         kms: aws_sdk_kms::Client,
         kms_key_id: impl Into<String>,
         subject: impl Into<String>,
+    ) -> Result<Self, AuthError> {
+        Self::with_algorithm(kms, kms_key_id, subject, JwtAlgorithm::Es256)
+    }
+
+    /// Issues ML-DSA-65 bearer JWTs using an AWS KMS `ML_DSA_65` key.
+    pub fn new_ml_dsa_65(
+        kms: aws_sdk_kms::Client,
+        kms_key_id: impl Into<String>,
+        subject: impl Into<String>,
+    ) -> Result<Self, AuthError> {
+        Self::with_algorithm(kms, kms_key_id, subject, JwtAlgorithm::MlDsa65)
+    }
+
+    fn with_algorithm(
+        kms: aws_sdk_kms::Client,
+        kms_key_id: impl Into<String>,
+        subject: impl Into<String>,
+        algorithm: JwtAlgorithm,
     ) -> Result<Self, AuthError> {
         let kms_key_id = kms_key_id.into();
         if kms_key_id.is_empty() {
@@ -105,6 +155,7 @@ impl JwtAuthProvider {
                 client: with_sign_timeout(kms),
                 key_id: kms_key_id,
             }),
+            algorithm,
             subject: subject.into(),
             lifetime: TOKEN_LIFETIME,
             cache: Mutex::new(None),
@@ -136,7 +187,7 @@ impl JwtAuthProvider {
         }
 
         let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Header {
-            alg: "ES256",
+            alg: self.algorithm.jose_name(),
             typ: "JWT",
         })?);
         let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Claims {
@@ -144,10 +195,24 @@ impl JwtAuthProvider {
             exp,
         })?);
         let signing_input = format!("{header}.{claims}");
-        let der = self.signer.sign(signing_input.as_bytes()).await?;
-        let signature = der_to_jws(&der)?;
+        let signature = self
+            .signer
+            .sign(self.algorithm, signing_input.as_bytes())
+            .await?;
+        let signature = match self.algorithm {
+            JwtAlgorithm::Es256 => URL_SAFE_NO_PAD.encode(der_to_jws(&signature)?),
+            JwtAlgorithm::MlDsa65 if signature.len() == ML_DSA_65_SIGNATURE_LEN => {
+                URL_SAFE_NO_PAD.encode(signature)
+            }
+            JwtAlgorithm::MlDsa65 => {
+                return Err(AuthError::KmsSign(format!(
+                    "KMS returned a {}-byte signature, expected {ML_DSA_65_SIGNATURE_LEN} bytes for ML-DSA-65",
+                    signature.len()
+                )));
+            }
+        };
         Ok(CachedToken {
-            token: format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature)),
+            token: format!("{signing_input}.{signature}"),
             refresh_at,
         })
     }
@@ -168,11 +233,7 @@ impl AuthProvider for JwtAuthProvider {
         {
             return Ok(cached.token.clone());
         }
-        let issued = self
-            .generate_token()
-            .await
-            .map_err(|error| AuthError::KmsSign(error.to_string()))
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+        let issued = self.generate_token().await?;
         let token = issued.token.clone();
         *cache = Some(issued);
         Ok(token)
@@ -199,29 +260,35 @@ mod tests {
 
     use super::*;
 
+    // SEQUENCE { INTEGER 1, INTEGER 1 }
+    const TEST_ES256_DER: [u8; 8] = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
+    const TEST_ML_DSA_65_SIGNATURE: [u8; ML_DSA_65_SIGNATURE_LEN] = [0x9f; ML_DSA_65_SIGNATURE_LEN];
+
     struct CountingSigner {
-        der: Vec<u8>,
+        signature: Vec<u8>,
         calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
     impl JwtSigner for CountingSigner {
-        async fn sign(&self, _signing_input: &[u8]) -> Result<Vec<u8>, AuthError> {
+        async fn sign(
+            &self,
+            _algorithm: JwtAlgorithm,
+            _signing_input: &[u8],
+        ) -> Result<Vec<u8>, AuthError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(self.der.clone())
+            Ok(self.signature.clone())
         }
     }
 
     fn provider(calls: Arc<AtomicUsize>, lifetime: Duration) -> JwtAuthProvider {
-        JwtAuthProvider {
-            signer: Arc::new(CountingSigner {
-                der: der_r1_s1(),
-                calls,
-            }),
-            subject: "example-client".to_owned(),
-            lifetime,
-            cache: Mutex::new(None),
-        }
+        let mut provider = JwtAuthProvider::new(dummy_kms(), "test-key", "example-client").unwrap();
+        provider.signer = Arc::new(CountingSigner {
+            signature: TEST_ES256_DER.to_vec(),
+            calls,
+        });
+        provider.lifetime = lifetime;
+        provider
     }
 
     fn dummy_kms() -> aws_sdk_kms::Client {
@@ -236,14 +303,9 @@ mod tests {
         )
     }
 
-    fn der_r1_s1() -> Vec<u8> {
-        // SEQUENCE { INTEGER 1, INTEGER 1 }
-        vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]
-    }
-
     #[test]
     fn der_to_jws_pads_r_and_s_to_32_bytes() {
-        let jws = der_to_jws(&der_r1_s1()).unwrap();
+        let jws = der_to_jws(&TEST_ES256_DER).unwrap();
         assert_eq!(jws.len(), 64);
         assert_eq!(&jws[..31], &[0; 31]);
         assert_eq!(jws[31], 1);
@@ -254,7 +316,7 @@ mod tests {
     #[test]
     fn der_to_jws_strips_sign_padding() {
         // INTEGER 0x80 is encoded as 00 80.
-        let der = vec![0x30, 0x08, 0x02, 0x02, 0x00, 0x80, 0x02, 0x02, 0x00, 0x81];
+        let der = [0x30, 0x08, 0x02, 0x02, 0x00, 0x80, 0x02, 0x02, 0x00, 0x81];
         let jws = der_to_jws(&der).unwrap();
         assert_eq!(jws[31], 0x80);
         assert_eq!(jws[63], 0x81);
@@ -264,29 +326,63 @@ mod tests {
 
     #[test]
     fn der_to_jws_rejects_trailing_bytes() {
-        let mut der = der_r1_s1();
+        let mut der = TEST_ES256_DER.to_vec();
         der.push(0x00);
         assert!(matches!(der_to_jws(&der), Err(AuthError::InvalidDer)));
     }
 
+    #[tokio::test]
+    async fn ml_dsa_65_rejects_signatures_of_the_wrong_size() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut provider =
+            JwtAuthProvider::new_ml_dsa_65(dummy_kms(), "test-key", "example-client").unwrap();
+        for actual in [0, ML_DSA_65_SIGNATURE_LEN - 1, ML_DSA_65_SIGNATURE_LEN + 1] {
+            provider.signer = Arc::new(CountingSigner {
+                signature: vec![0; actual],
+                calls: Arc::clone(&calls),
+            });
+            let error = AuthProvider::token(&provider).await.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<AuthError>(),
+                Some(AuthError::KmsSign(message)) if message.contains(&format!("{actual}-byte signature"))
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
     #[test]
-    fn new_rejects_an_empty_key_id() {
+    fn constructors_reject_an_empty_key_id() {
         assert!(matches!(
             JwtAuthProvider::new(dummy_kms(), "", "example-client"),
+            Err(AuthError::MissingKeyId)
+        ));
+        assert!(matches!(
+            JwtAuthProvider::new_ml_dsa_65(dummy_kms(), "", "example-client"),
             Err(AuthError::MissingKeyId)
         ));
     }
 
     #[tokio::test]
-    async fn token_is_an_es256_jwt_with_sub_and_exp() {
+    async fn constructors_issue_jwts_with_the_selected_algorithm() {
+        let es256 = provider(Arc::new(AtomicUsize::new(0)), TOKEN_LIFETIME);
+        let mut ml_dsa_65 =
+            JwtAuthProvider::new_ml_dsa_65(dummy_kms(), "test-key", "example-client").unwrap();
+        ml_dsa_65.signer = Arc::new(CountingSigner {
+            signature: TEST_ML_DSA_65_SIGNATURE.to_vec(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+
+        assert_token(&es256, "ES256", &der_to_jws(&TEST_ES256_DER).unwrap()).await;
+        assert_token(&ml_dsa_65, "ML-DSA-65", &TEST_ML_DSA_65_SIGNATURE).await;
+    }
+
+    async fn assert_token(provider: &JwtAuthProvider, algorithm: &str, expected_signature: &[u8]) {
         let before = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs()
             + 300;
-        let token = AuthProvider::token(&provider(Arc::new(AtomicUsize::new(0)), TOKEN_LIFETIME))
-            .await
-            .unwrap();
+        let token = AuthProvider::token(provider).await.unwrap();
         let after = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -298,8 +394,7 @@ mod tests {
 
         let header: serde_json::Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
-        assert_eq!(header["alg"], "ES256");
-        assert_eq!(header["typ"], "JWT");
+        assert_eq!(header, serde_json::json!({"alg": algorithm, "typ": "JWT"}));
 
         let claims: serde_json::Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
@@ -311,7 +406,7 @@ mod tests {
         );
 
         let signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
-        assert_eq!(signature.len(), 64);
+        assert_eq!(signature, expected_signature);
     }
 
     #[tokio::test]

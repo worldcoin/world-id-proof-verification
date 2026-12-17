@@ -1,4 +1,4 @@
-//! JWT auth for ownership verification: ES256 bearer tokens verified against
+//! JWT auth for ownership verification: ES256 and ML-DSA-65 bearer tokens verified against
 //! per-service public keys configured at startup (no JWKS).
 
 use std::collections::HashMap;
@@ -10,32 +10,104 @@ use axum::http::{header::AUTHORIZATION, request::Parts, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use eyre::{bail, Context};
-use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+use jwt_simple::{
+    prelude::{
+        Clock, Duration, ECDSAP256PublicKeyLike, ES256PublicKey, MLDSA65PublicKey,
+        MLDSAPublicKeyLike, NoCustomClaims, VerificationOptions,
+    },
+    JWTError,
+};
+use openssl::nid::Nid;
+use openssl::pkey::{KeyType, PKey};
 use serde::Deserialize;
+use serde_json::Value;
 use tracing::warn;
 
 const LEEWAY_SECONDS: u64 = 60;
 
-#[derive(Debug, Deserialize)]
-struct Claims {
-    sub: String,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawServiceKeys {
     current: String,
-    #[serde(default)]
     previous: Option<String>,
 }
 
+enum TrustedKey {
+    Es256(ES256PublicKey),
+    MlDsa65(MLDSA65PublicKey),
+}
+
+impl TrustedKey {
+    fn from_pem(pem: &str) -> eyre::Result<Self> {
+        let key = PKey::public_key_from_pem(pem.as_bytes())?;
+        if key.is_a(KeyType::ML_DSA_65) {
+            return MLDSA65PublicKey::from_bytes(&key.raw_public_key()?)
+                .map(Self::MlDsa65)
+                .map_err(|_| eyre::eyre!("invalid ML-DSA-65 public key"));
+        }
+        if key.ec_key().ok().and_then(|ec| ec.group().curve_name()) == Some(Nid::X9_62_PRIME256V1) {
+            return ES256PublicKey::from_pem(pem)
+                .map(Self::Es256)
+                .map_err(|_| eyre::eyre!("invalid P-256 public key"));
+        }
+        bail!("expected a P-256 or ML-DSA-65 public key")
+    }
+}
+
 struct ServiceKeys {
-    current: DecodingKey,
-    previous: Option<DecodingKey>,
+    current: TrustedKey,
+    previous: Option<TrustedKey>,
 }
 
 impl ServiceKeys {
-    fn candidates(&self) -> impl Iterator<Item = &DecodingKey> {
-        std::iter::once(&self.current).chain(self.previous.iter())
+    fn verify_token(
+        &self,
+        token: &str,
+        alg: &str,
+        typ: Option<&str>,
+        sub: &str,
+    ) -> Result<(), AuthError> {
+        let options = || {
+            Some(VerificationOptions {
+                // jwt-simple accepts JWT and +JWT by default, but needs the full
+                // media type explicitly (RFC 7515 §4.1.9).
+                required_signature_type: typ
+                    .filter(|t| t.eq_ignore_ascii_case("application/jwt"))
+                    .map(str::to_owned),
+                required_subject: Some(sub.to_owned()),
+                time_tolerance: Some(Duration::from_secs(LEEWAY_SECONDS)),
+                ..Default::default()
+            })
+        };
+        for key in std::iter::once(&self.current).chain(self.previous.iter()) {
+            let result = match (alg, key) {
+                ("ES256", TrustedKey::Es256(key)) => {
+                    key.verify_token::<NoCustomClaims>(token, options())
+                }
+                ("ML-DSA-65", TrustedKey::MlDsa65(key)) => {
+                    key.verify_token::<NoCustomClaims>(token, options())
+                }
+                _ => continue,
+            };
+            let error = match result {
+                Ok(verified) => {
+                    // jwt-simple checks exp when present. Our callers must supply it.
+                    verified.expires_at.ok_or(AuthError::MissingOrInvalidExp)?;
+                    return Ok(());
+                }
+                Err(error) => error,
+            };
+            // Only a signature mismatch can be resolved by trying the other key.
+            return Err(match error.downcast_ref::<JWTError>() {
+                Some(JWTError::InvalidSignature) => continue,
+                Some(JWTError::TokenHasExpired) => AuthError::Expired,
+                Some(JWTError::TokenNotValidYet | JWTError::ClockDrift) => AuthError::NotYetValid,
+                Some(JWTError::InternalError(_)) => AuthError::ValidationFailed,
+                None if error.is::<serde_json::Error>() => AuthError::InvalidClaims,
+                _ => AuthError::Malformed,
+            });
+        }
+        Err(AuthError::BadSignature)
     }
 }
 
@@ -86,9 +158,11 @@ impl AuthError {
             Self::MissingToken => "Authorization header or bearer token is missing",
             Self::BadScheme => "Authorization header must use Bearer <jwt>",
             Self::Malformed => "JWT structure, encoding, or JSON is malformed",
-            Self::BadAlg => "JWT algorithm is unsupported; ES256 is required",
+            Self::BadAlg => "JWT algorithm is unsupported; expected ES256 or ML-DSA-65",
             Self::MissingSub => "JWT is missing the required sub claim",
-            Self::InvalidClaims => "JWT claims must be an object with a string sub claim",
+            Self::InvalidClaims => {
+                "JWT claims must be an object with a string sub and valid claim types"
+            }
             Self::MissingOrInvalidExp => "JWT exp claim is missing or is not a valid numeric date",
             Self::UnknownSub => "JWT sub has no configured trusted public keys",
             Self::BadSignature => {
@@ -96,7 +170,7 @@ impl AuthError {
             }
             Self::Expired => "JWT has expired beyond the 60-second clock-skew allowance",
             Self::NotYetValid => {
-                "JWT nbf is in the future beyond the 60-second clock-skew allowance"
+                "JWT nbf or iat is in the future beyond the 60-second clock-skew allowance"
             }
             Self::ValidationFailed => "JWT validation failed with an unexpected validator error",
         }
@@ -104,138 +178,99 @@ impl AuthError {
 }
 
 impl JwtKeyStore {
-    /// Parses `{service: {current: <PEM>, previous?: <PEM>}}`. Fails closed on an
-    /// empty map, bad JSON, or an un-parseable key so startup can refuse to serve.
+    /// Parses P-256 or ML-DSA-65 SPKI PEMs in `{service: {current: <PEM>, previous?: <PEM>}}`.
     pub fn from_json(raw: &str) -> eyre::Result<Self> {
         let parsed: HashMap<String, RawServiceKeys> = serde_json::from_str(raw).wrap_err(
             "jwt_trusted_keys must be a JSON object of {service: {current, previous?}}",
         )?;
-
         if parsed.is_empty() {
             bail!("jwt_trusted_keys must configure at least one trusted service key");
         }
 
         let mut keys = HashMap::with_capacity(parsed.len());
         for (sub, raw_keys) in parsed {
-            let current = DecodingKey::from_ec_pem(raw_keys.current.as_bytes())
-                .wrap_err_with(|| format!("invalid `current` public key for service {sub:?}"))?;
+            let parse_key = |slot: &str, pem: &str| {
+                TrustedKey::from_pem(pem)
+                    .wrap_err_with(|| format!("invalid `{slot}` public key for service {sub:?}"))
+            };
+            let current = parse_key("current", &raw_keys.current)?;
             let previous = raw_keys
                 .previous
                 .as_deref()
-                .map(|pem| {
-                    DecodingKey::from_ec_pem(pem.as_bytes()).wrap_err_with(|| {
-                        format!("invalid `previous` public key for service {sub:?}")
-                    })
-                })
+                .map(|pem| parse_key("previous", pem))
                 .transpose()?;
             keys.insert(sub, ServiceKeys { current, previous });
         }
-
         Ok(Self { keys })
     }
 
     pub fn authenticate(&self, token: &str) -> Result<String, AuthError> {
-        let header = decode_header(token).map_err(|err| {
-            // Unknown algorithm names (including `none`) are reported as JSON
-            // errors by jsonwebtoken's Header deserializer. Classify them
-            // without parsing error text or logging the untrusted header.
-            let unsupported_algorithm = token
-                .split('.')
-                .next()
-                .and_then(|part| data_encoding::BASE64URL_NOPAD.decode(part.as_bytes()).ok())
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some_and(|header| {
-                    header
-                        .get("alg")
-                        .and_then(|alg| alg.as_str())
-                        .is_some_and(|alg| alg != "ES256")
-                });
-            if unsupported_algorithm {
-                AuthError::BadAlg
-            } else {
-                map_jwt_error(&err)
-            }
-        })?;
-        if header.alg != Algorithm::ES256 {
+        let (signing_input, _) = token.rsplit_once('.').ok_or(AuthError::Malformed)?;
+        let (header, payload) = signing_input.split_once('.').ok_or(AuthError::Malformed)?;
+
+        let header = decode_json_segment(header)?;
+        let alg = header
+            .get("alg")
+            .and_then(Value::as_str)
+            .ok_or(AuthError::Malformed)?;
+        if !matches!(alg, "ES256" | "ML-DSA-65") {
             return Err(AuthError::BadAlg);
         }
+        // No critical JOSE extensions are supported. JWTs use base64url payloads.
+        if header.get("crit").is_some()
+            || header
+                .get("b64")
+                .is_some_and(|b64| b64.as_bool() != Some(true))
+        {
+            return Err(AuthError::Malformed);
+        }
 
-        // The unverified `sub` only selects which key to check; the signature is
-        // still fully verified below, so a forged `sub` cannot help an attacker.
-        let sub = unverified_sub(token)?;
-        let service_keys = self.keys.get(&sub).ok_or(AuthError::UnknownSub)?;
+        let claims = decode_json_segment(payload)?;
+        let claims = claims.as_object().ok_or(AuthError::InvalidClaims)?;
+        // The unverified subject selects the trusted keys for the signature check.
+        let sub = claims
+            .get("sub")
+            .ok_or(AuthError::MissingSub)?
+            .as_str()
+            .ok_or(AuthError::InvalidClaims)?;
+        let service_keys = self.keys.get(sub).ok_or(AuthError::UnknownSub)?;
 
-        let mut validation = Validation::new(Algorithm::ES256);
-        validation.leeway = LEEWAY_SECONDS;
-        validation.validate_exp = true;
-        validation.validate_nbf = true;
-        validation.set_required_spec_claims(&["exp", "sub"]);
-        validation.validate_aud = false;
+        let typ = header.get("typ").and_then(Value::as_str);
+        match service_keys.verify_token(token, alg, typ, sub) {
+            // Distinguish invalid expiration dates in rejection telemetry.
+            Err(AuthError::InvalidClaims) if claims.get("exp").and_then(numeric_date).is_none() => {
+                return Err(AuthError::MissingOrInvalidExp);
+            }
+            result => result?,
+        }
 
-        let mut last_err = AuthError::BadSignature;
-        for key in service_keys.candidates() {
-            match decode::<Claims>(token, key, &validation) {
-                Ok(data) => {
-                    if data.claims.sub != sub {
-                        return Err(AuthError::BadSignature);
-                    }
-                    return Ok(sub);
-                }
-                Err(err) => {
-                    let mapped = map_jwt_error(&err);
-                    // Only a signature mismatch can be resolved by trying the
-                    // previous key. Preserve claim failures after a matching key
-                    // instead of masking them with that other key's mismatch.
-                    if mapped != AuthError::BadSignature {
-                        return Err(mapped);
-                    }
-                    last_err = mapped;
-                }
+        // jwt-simple truncates floats and saturates out-of-range values. Keep
+        // fractional dates within bounds and preserve the original nbf rounding.
+        if let Some(exp) = claims.get("exp").filter(|v| v.is_f64()) {
+            numeric_date(exp).ok_or(AuthError::MissingOrInvalidExp)?;
+        }
+        if let Some(nbf) = claims.get("nbf").filter(|v| v.is_f64()) {
+            let seconds = numeric_date(nbf).ok_or(AuthError::InvalidClaims)?;
+            if seconds > Clock::now_since_epoch().as_secs() + LEEWAY_SECONDS {
+                return Err(AuthError::NotYetValid);
             }
         }
-        Err(last_err)
+        Ok(sub.to_owned())
     }
 }
 
-fn unverified_sub(token: &str) -> Result<String, AuthError> {
-    let mut parts = token.split('.');
-    let (_header, payload, _sig) = (
-        parts.next().ok_or(AuthError::Malformed)?,
-        parts.next().ok_or(AuthError::Malformed)?,
-        parts.next().ok_or(AuthError::Malformed)?,
-    );
-    if parts.next().is_some() {
-        return Err(AuthError::Malformed);
-    }
+fn decode_json_segment(segment: &str) -> Result<Value, AuthError> {
     let bytes = data_encoding::BASE64URL_NOPAD
-        .decode(payload.as_bytes())
+        .decode(segment.as_bytes())
         .map_err(|_| AuthError::Malformed)?;
-    let claims: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| AuthError::Malformed)?;
-    let claims = claims.as_object().ok_or(AuthError::InvalidClaims)?;
-    claims
-        .get("sub")
-        .ok_or(AuthError::MissingSub)?
-        .as_str()
-        .map(str::to_owned)
-        .ok_or(AuthError::InvalidClaims)
+    serde_json::from_slice(&bytes).map_err(|_| AuthError::Malformed)
 }
 
-fn map_jwt_error(err: &jsonwebtoken::errors::Error) -> AuthError {
-    use jsonwebtoken::errors::ErrorKind;
-    match err.kind() {
-        ErrorKind::ExpiredSignature => AuthError::Expired,
-        ErrorKind::ImmatureSignature => AuthError::NotYetValid,
-        ErrorKind::InvalidSignature => AuthError::BadSignature,
-        ErrorKind::InvalidAlgorithm | ErrorKind::InvalidAlgorithmName => AuthError::BadAlg,
-        ErrorKind::MissingRequiredClaim(claim) if claim == "exp" => AuthError::MissingOrInvalidExp,
-        ErrorKind::MissingRequiredClaim(claim) if claim == "sub" => AuthError::MissingSub,
-        ErrorKind::InvalidToken
-        | ErrorKind::Base64(_)
-        | ErrorKind::Json(_)
-        | ErrorKind::Utf8(_) => AuthError::Malformed,
-        _ => AuthError::ValidationFailed,
-    }
+fn numeric_date(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let seconds = value.as_f64()?;
+        (seconds >= 0.0 && seconds < u64::MAX as f64).then(|| seconds.round() as u64)
+    })
 }
 
 fn reject(err: AuthError) -> Response {
@@ -308,16 +343,9 @@ where
 mod tests {
     use super::*;
 
-    const PUB: &str = "-----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUSNoOTQ1btpM2g/qgEu0WcHiWyI/
-atv3mk0wsGC8wFettFG2AK6UDoOvNmIeQ6rsUOzqe3i8Rziw5s724OWdKw==
------END PUBLIC KEY-----
-";
-
-    fn json_current_only(sub: &str) -> String {
-        let mut map = serde_json::Map::new();
-        map.insert(sub.to_string(), serde_json::json!({ "current": PUB }));
-        serde_json::Value::Object(map).to_string()
+    fn public_key_pem(key_type: KeyType) -> String {
+        let key = PKey::private_key_from_seed(None, key_type, None, &[42; 32]).unwrap();
+        String::from_utf8(key.public_key_to_pem().unwrap()).unwrap()
     }
 
     #[test]
@@ -339,15 +367,37 @@ atv3mk0wsGC8wFettFG2AK6UDoOvNmIeQ6rsUOzqe3i8Rziw5s724OWdKw==
 
     #[test]
     fn current_only_entry_is_valid() {
-        let store = JwtKeyStore::from_json(&json_current_only("svc")).expect("valid config");
-        let keys = store.keys.get("svc").expect("service present");
-        assert!(keys.previous.is_none());
+        let pem = public_key_pem(KeyType::ML_DSA_65);
+        let raw = serde_json::json!({"svc": {"current": pem}});
+        let store = JwtKeyStore::from_json(&raw.to_string()).expect("valid config");
+        assert!(store.keys["svc"].previous.is_none());
     }
 
     #[test]
-    fn current_and_previous_entry_loads_both() {
-        let raw = format!(r#"{{"svc":{{"current":{PUB:?},"previous":{PUB:?}}}}}"#);
-        let store = JwtKeyStore::from_json(&raw).expect("valid config");
-        assert!(store.keys.get("svc").unwrap().previous.is_some());
+    fn current_and_previous_entries_load_both_keys() {
+        let pem = public_key_pem(KeyType::ML_DSA_65);
+        let raw = serde_json::json!({"svc": {"current": pem, "previous": pem}});
+        let store = JwtKeyStore::from_json(&raw.to_string()).expect("valid config");
+        assert!(store.keys["svc"].previous.is_some());
+    }
+
+    #[test]
+    fn other_key_algorithms_are_rejected_in_both_slots() {
+        let ml_dsa_65_pem = public_key_pem(KeyType::ML_DSA_65);
+        for pem in [
+            public_key_pem(KeyType::ML_DSA_44),
+            String::from_utf8(
+                PKey::ec_gen("secp384r1")
+                    .unwrap()
+                    .public_key_to_pem()
+                    .unwrap(),
+            )
+            .unwrap(),
+        ] {
+            for (current, previous) in [(&ml_dsa_65_pem, &pem), (&pem, &ml_dsa_65_pem)] {
+                let raw = serde_json::json!({"svc": {"current": current, "previous": previous}});
+                assert!(JwtKeyStore::from_json(&raw.to_string()).is_err());
+            }
+        }
     }
 }

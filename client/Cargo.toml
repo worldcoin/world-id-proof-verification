@@ -12,7 +12,7 @@ description = "Client for World ID 4.x ownership proofs"
 api-types = { version = "0.1.0", path = "../api-types" }
 async-trait = "0.1"
 attested-request = "0.1.1"
-aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-kms = { version = "1.76.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 base64 = "0.22"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

@@ -43,7 +43,7 @@ futures-util = "0.3.30"
 eyre = "0.6.12"
 data-encoding = "2.6.0"
 metrics = "0.24.6"
-openssl = { version = "0.10.64", features = ["vendored"] }
+openssl = { version = "0.10.81", features = ["vendored"] }
 # Async Redis client for the single-use nonce store. `tokio-native-tls-comp`
 # reuses the vendored OpenSSL stack for `rediss://`; default features are off.
 redis = { version = "1.0.3", default-features = false, features = [
@@ -63,6 +63,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }
 jsonwebtoken = "9"
+jwt-simple = { version = "0.15.3", default-features = false, features = ["pure-rust"] }
 # Human-friendly byte-size parsing ("512KiB", "1MB") for `Config::max_body_bytes`,
 # falling back to a plain integer for backward-compatible env values.
 bytesize = "2.4.2"
