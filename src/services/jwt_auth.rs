@@ -60,9 +60,20 @@ struct ServiceKeys {
 }
 
 impl ServiceKeys {
-    fn verify_token(&self, token: &str, alg: &str, sub: &str) -> Result<(), AuthError> {
+    fn verify_token(
+        &self,
+        token: &str,
+        alg: &str,
+        typ: Option<&str>,
+        sub: &str,
+    ) -> Result<(), AuthError> {
         let options = || {
             Some(VerificationOptions {
+                // jwt-simple accepts JWT and +JWT by default, but needs the full
+                // media type explicitly (RFC 7515 §4.1.9).
+                required_signature_type: typ
+                    .filter(|t| t.eq_ignore_ascii_case("application/jwt"))
+                    .map(str::to_owned),
                 required_subject: Some(sub.to_owned()),
                 time_tolerance: Some(Duration::from_secs(LEEWAY_SECONDS)),
                 ..Default::default()
@@ -224,7 +235,8 @@ impl JwtKeyStore {
             .ok_or(AuthError::InvalidClaims)?;
         let service_keys = self.keys.get(sub).ok_or(AuthError::UnknownSub)?;
 
-        match service_keys.verify_token(token, alg, sub) {
+        let typ = header.get("typ").and_then(Value::as_str);
+        match service_keys.verify_token(token, alg, typ, sub) {
             // Distinguish invalid expiration dates in rejection telemetry.
             Err(AuthError::InvalidClaims) if claims.get("exp").and_then(numeric_date).is_none() => {
                 return Err(AuthError::MissingOrInvalidExp);

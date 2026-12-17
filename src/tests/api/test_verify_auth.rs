@@ -9,6 +9,7 @@ mod verify_auth_endpoint {
     use axum::http::StatusCode;
     use axum::response::Response;
     use chrono::Utc;
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     use openssl::{
         pkey::{PKey, Private},
         sign::Signer,
@@ -93,6 +94,20 @@ mod verify_auth_endpoint {
         let resp = post_json_authed(app(), VERIFY, &sample_request(), "Bearer not.a.jwt").await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(msg_of(resp).await, "unauthorized");
+    }
+
+    #[test]
+    fn es256_accepts_short_and_full_jwt_media_types() {
+        let keys = test_jwt_keys();
+        let pem = svc_a_previous_priv().private_key_to_pem_pkcs8().unwrap();
+        let key = EncodingKey::from_ec_pem(&pem).unwrap();
+        let claims = json!({"sub": TEST_SVC, "exp": Utc::now().timestamp() + 3600});
+        for typ in ["JWT", "application/jwt", "Application/JWT"] {
+            let mut header = Header::new(Algorithm::ES256);
+            header.typ = Some(typ.to_owned());
+            let token = encode(&header, &claims, &key).unwrap();
+            assert_eq!(keys.authenticate(&token).as_deref(), Ok(TEST_SVC), "{typ}");
+        }
     }
 
     #[test]

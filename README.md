@@ -64,9 +64,9 @@ The accepted public keys are configured in `JWT_TRUSTED_KEYS`.
   `exp`. It checks `nbf` and `iat` when present and allows 60 seconds of clock
   skew. The verifier accepts any well-formed `iss` and `aud` values.
 - **Validation.** The service uses `jwt-simple` with its `pure-rust` feature
-  for bearer signatures and claims. If present, `typ` must be `JWT` or end
-  in `+JWT` (case-insensitive). Critical extensions and unencoded payloads
-  are unsupported.
+  for bearer signatures and claims. If present, `typ` must be `JWT`,
+  `application/jwt`, or a value ending in `+JWT` (case-insensitive).
+  Critical extensions and unencoded payloads are unsupported.
 - **Identity binding.** `JWT_TRUSTED_KEYS` maps each service name to its
   SPKI public keys. A signature must verify with a key matching both the
   token's `sub` and its `alg`. The verifier determines each key's algorithm at startup.
