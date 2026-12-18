@@ -43,6 +43,16 @@ env:
       configMapKeyRef:
         key: WEB_CHALLENGE_SIGNING_KEY_PUBLIC_KEY
         name: application-config
+  WEB_CHALLENGE_SIGNING_KEY_ROTATION_ID:
+    valueFrom:
+      configMapKeyRef:
+        key: WEB_CHALLENGE_ML_DSA_65_SIGNING_KEY_ID
+        name: application-config
+  WEB_CHALLENGE_SIGNING_KEY_ROTATION_PUBLIC_KEY:
+    valueFrom:
+      configMapKeyRef:
+        key: WEB_CHALLENGE_ML_DSA_65_SIGNING_KEY_PUBLIC_KEY
+        name: application-config
 
 imagePullSecrets:
   enabled: true
