@@ -17,7 +17,7 @@ use world_id_proof_verification::{
     models::challenge_model::{ChallengeId, Nonce, NonceObject},
     services::{
         nonce_store::{NonceStore, NonceStoreError, WebChallengeClaim},
-        web_challenge_issuer::{WebChallengeIssueError, WebChallengeSigner},
+        web_challenge_issuer::{WebChallengeAlgorithm, WebChallengeIssueError, WebChallengeSigner},
     },
 };
 
@@ -78,7 +78,11 @@ struct FailingSigner;
 
 #[async_trait]
 impl WebChallengeSigner for FailingSigner {
-    async fn sign(&self, _signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
+    async fn sign(
+        &self,
+        _signing_input: &[u8],
+        _algorithm: WebChallengeAlgorithm,
+    ) -> Result<Vec<u8>, WebChallengeIssueError> {
         Err(WebChallengeIssueError::Timeout)
     }
 }
@@ -87,7 +91,11 @@ struct UnusedSigner;
 
 #[async_trait]
 impl WebChallengeSigner for UnusedSigner {
-    async fn sign(&self, _signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
+    async fn sign(
+        &self,
+        _signing_input: &[u8],
+        _algorithm: WebChallengeAlgorithm,
+    ) -> Result<Vec<u8>, WebChallengeIssueError> {
         panic!("preflight called the signer")
     }
 }

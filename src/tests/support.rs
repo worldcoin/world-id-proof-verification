@@ -39,7 +39,9 @@ use world_id_proof_verification::{
         },
         ownership_proof_verifier::{DynOwnershipProofVerifier, OwnershipProofVerifier},
         proof_verifier::{DynProofVerifier, SemaphoreVerifier},
-        web_challenge_issuer::{WebChallengeIssueError, WebChallengeIssuer, WebChallengeSigner},
+        web_challenge_issuer::{
+            WebChallengeAlgorithm, WebChallengeIssueError, WebChallengeIssuer, WebChallengeSigner,
+        },
         web_challenge_verifier::WebChallengeVerifier,
     },
 };
@@ -298,8 +300,16 @@ pub struct TestWebChallengeSigner(pub PKey<Private>);
 
 #[async_trait]
 impl WebChallengeSigner for TestWebChallengeSigner {
-    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
-        let mut signer = Signer::new(MessageDigest::sha256(), &self.0).unwrap();
+    async fn sign(
+        &self,
+        signing_input: &[u8],
+        algorithm: WebChallengeAlgorithm,
+    ) -> Result<Vec<u8>, WebChallengeIssueError> {
+        let mut signer = match algorithm {
+            WebChallengeAlgorithm::Es256 => Signer::new(MessageDigest::sha256(), &self.0),
+            WebChallengeAlgorithm::MlDsa65 => Signer::new_without_digest(&self.0),
+        }
+        .unwrap();
         Ok(signer.sign_oneshot_to_vec(signing_input).unwrap())
     }
 }
@@ -312,20 +322,20 @@ pub fn create_web_app(
 ) -> Router {
     cfg.deployment_type = DeploymentType::Web;
     let public_key = std::str::from_utf8(public_key_pem).unwrap();
+    let verifier = WebChallengeVerifier::new(
+        TEST_WEB_CHALLENGE_ISSUER,
+        (TEST_WEB_CHALLENGE_KEY_ID.parse().unwrap(), public_key),
+        None,
+    )
+    .unwrap();
     deps.web = Some(WebDeps {
         challenge_issuer: Arc::new(WebChallengeIssuer::new(
             TEST_WEB_CHALLENGE_ISSUER.to_owned(),
             TEST_WEB_CHALLENGE_KEY_ID.to_owned(),
             Arc::new(signer),
+            verifier.signing_algorithm(),
         )),
-        challenge_verifier: Arc::new(
-            WebChallengeVerifier::new(
-                TEST_WEB_CHALLENGE_ISSUER,
-                (TEST_WEB_CHALLENGE_KEY_ID.parse().unwrap(), public_key),
-                None,
-            )
-            .unwrap(),
-        ),
+        challenge_verifier: Arc::new(verifier),
     });
     create_app(cfg, deps)
 }
