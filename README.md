@@ -175,19 +175,23 @@ evidence or replay. Malformed input returns `400`, oversized input returns
 
 ### Web signing configuration
 
-Set `WEB_CHALLENGE_ISSUER` to the web deployment's canonical HTTPS origin and
-`WEB_CHALLENGE_SIGNING_KEY_ID` to the UUID of its dedicated AWS KMS P-256
-signing key (`ECC_NIST_P256`). Set `WEB_CHALLENGE_SIGNING_KEY_PUBLIC_KEY` to
-the corresponding P-256 SPKI PEM for local challenge verification. Tokens
-use the protected JWS algorithm `ES256`. Set `AWS_REGION` to the key's region
-and grant the pod identity permission to sign with that key using `ECDSA_SHA_256`.
+Set `WEB_CHALLENGE_ISSUER` to the web deployment's canonical HTTPS origin,
+`AWS_REGION` to the signing key's region, `WEB_CHALLENGE_SIGNING_KEY_ID` to its
+KMS UUID and `WEB_CHALLENGE_SIGNING_KEY_PUBLIC_KEY` to its SPKI PEM. The active
+public key determines the JWS algorithm and the KMS signing permission required.
 
-For key rotation, distribute the new key UUID and PEM to all verifiers as
-`WEB_CHALLENGE_SIGNING_KEY_ROTATION_ID` and
-`WEB_CHALLENGE_SIGNING_KEY_ROTATION_PUBLIC_KEY`. Then switch the active signing
-key ID and PEM to the new pair and move the old pair into the rotation settings.
-Keep the old pair there until its last challenge expires. Keep both keys trusted
-during a signing rollback.
+| KMS key spec | JWS algorithm | KMS signing algorithm (RAW) |
+|---|---|---|
+| `ECC_NIST_P256` | `ES256` | `ECDSA_SHA_256` |
+| `ML_DSA_65` | `ML-DSA-65` | `ML_DSA_SHAKE_256` |
+
+For rotation, deploy dual-algorithm verification first. Keep ES256 active and
+configure `WEB_CHALLENGE_SIGNING_KEY_ROTATION_ID` and
+`WEB_CHALLENGE_SIGNING_KEY_ROTATION_PUBLIC_KEY` with the ML-DSA-65 UUID and PEM.
+Once all verifiers trust both keys and consumers accept challenges up to 8 KiB,
+swap the active and rotation pairs to issue ML-DSA-65. Keep the previous key
+trusted for one hour after its last issuance. To roll back, swap the pairs back
+and retain both keys for the same overlap.
 
 With the web challenge settings and authorized AWS credentials, run the KMS
 interoperability check:

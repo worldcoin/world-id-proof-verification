@@ -262,7 +262,7 @@ mod tests {
         let mut fixture = build_v4_fixture(context).expect("generate a real web ownership proof");
         let bytes = roundtrip_proof(&mut fixture);
         let request = api_types::WebVerificationRequest {
-            challenge_token: "x".repeat(4096),
+            challenge_token: "x".repeat(8 * 1024),
             credential_sub: fixture.commitment.to_string(),
             proof: base64::engine::general_purpose::STANDARD.encode(&bytes),
         };

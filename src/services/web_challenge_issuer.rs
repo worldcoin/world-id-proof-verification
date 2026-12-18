@@ -7,7 +7,6 @@ use aws_sdk_kms::primitives::Blob;
 use aws_sdk_kms::types::{MessageType, SigningAlgorithmSpec};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
-use jsonwebtoken::{Algorithm, Header};
 use openssl::ecdsa::EcdsaSig;
 use rand::rngs::OsRng;
 use serde::Serialize;
@@ -19,11 +18,26 @@ use tracing::instrument::WithSubscriber;
 use crate::models::challenge_model::{ChallengeType, Nonce};
 
 pub(super) const CHALLENGE_TTL_SECONDS: i64 = 3600;
-pub(super) const CHALLENGE_ALGORITHM: Algorithm = Algorithm::ES256;
 pub(super) const CHALLENGE_TOKEN_TYPE: &str = "world-id-web-challenge-v1+jwt";
 pub(super) const CHALLENGE_AUDIENCE: &str = "web-face-signup-service";
+pub(super) const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
 const MAX_IN_FLIGHT_SIGNS: usize = 16;
 const SIGNING_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum WebChallengeAlgorithm {
+    Es256,
+    MlDsa65,
+}
+
+impl WebChallengeAlgorithm {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Es256 => "ES256",
+            Self::MlDsa65 => "ML-DSA-65",
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum WebChallengeIssueError {
@@ -33,7 +47,7 @@ pub enum WebChallengeIssueError {
     Timeout,
     #[error("KMS Sign failed (HTTP status: {http_status:?})")]
     Kms { http_status: Option<u16> },
-    #[error("web challenge signer did not return a valid DER-encoded P-256 signature")]
+    #[error("web challenge signer returned an invalid signature")]
     InvalidSignature,
     #[error("could not encode the web challenge")]
     Encode(#[from] serde_json::Error),
@@ -60,8 +74,12 @@ impl WebChallengeIssueError {
 
 #[async_trait]
 pub trait WebChallengeSigner: Send + Sync {
-    /// Returns the DER-encoded ECDSA P-256 signature over the JWS signing input.
-    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError>;
+    /// Signs the JWS signing input, returning DER-encoded ECDSA or raw ML-DSA-65 bytes.
+    async fn sign(
+        &self,
+        signing_input: &[u8],
+        algorithm: WebChallengeAlgorithm,
+    ) -> Result<Vec<u8>, WebChallengeIssueError>;
 }
 
 pub struct KmsWebChallengeSigner {
@@ -77,14 +95,22 @@ impl KmsWebChallengeSigner {
 
 #[async_trait]
 impl WebChallengeSigner for KmsWebChallengeSigner {
-    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
+    async fn sign(
+        &self,
+        signing_input: &[u8],
+        algorithm: WebChallengeAlgorithm,
+    ) -> Result<Vec<u8>, WebChallengeIssueError> {
+        let signing_algorithm = match algorithm {
+            WebChallengeAlgorithm::Es256 => SigningAlgorithmSpec::EcdsaSha256,
+            WebChallengeAlgorithm::MlDsa65 => SigningAlgorithmSpec::MlDsaShake256,
+        };
         let output = self
             .client
             .sign()
             .key_id(&self.key_id)
             .message(Blob::new(signing_input))
             .message_type(MessageType::Raw)
-            .signing_algorithm(SigningAlgorithmSpec::EcdsaSha256)
+            .signing_algorithm(signing_algorithm)
             .send()
             // The SDK can trace the serialized request and signature at TRACE.
             .with_subscriber(tracing::Dispatch::none())
@@ -128,6 +154,13 @@ fn encode_es256_signature(der: &[u8]) -> Result<[u8; 64], WebChallengeIssueError
 }
 
 #[derive(Serialize)]
+struct ProtectedHeader<'a> {
+    typ: &'static str,
+    alg: &'static str,
+    kid: &'a str,
+}
+
+#[derive(Serialize)]
 struct Claims<'a> {
     iss: &'a str,
     aud: &'static str,
@@ -141,15 +174,22 @@ pub struct WebChallengeIssuer {
     issuer: String,
     key_id: String,
     signer: Arc<dyn WebChallengeSigner>,
+    algorithm: WebChallengeAlgorithm,
     in_flight: Semaphore,
 }
 
 impl WebChallengeIssuer {
-    pub fn new(issuer: String, key_id: String, signer: Arc<dyn WebChallengeSigner>) -> Self {
+    pub fn new(
+        issuer: String,
+        key_id: String,
+        signer: Arc<dyn WebChallengeSigner>,
+        algorithm: WebChallengeAlgorithm,
+    ) -> Self {
         Self {
             issuer,
             key_id,
             signer,
+            algorithm,
             in_flight: Semaphore::new(MAX_IN_FLIGHT_SIGNS),
         }
     }
@@ -163,10 +203,10 @@ impl WebChallengeIssuer {
             .try_acquire()
             .map_err(|_| WebChallengeIssueError::Busy)?;
 
-        let header = Header {
-            kid: Some(self.key_id.clone()),
-            typ: Some(CHALLENGE_TOKEN_TYPE.to_owned()),
-            ..Header::new(CHALLENGE_ALGORITHM)
+        let header = ProtectedHeader {
+            typ: CHALLENGE_TOKEN_TYPE,
+            alg: self.algorithm.as_str(),
+            kid: &self.key_id,
         };
         let iat = Utc::now().timestamp();
         let claims = Claims {
@@ -181,10 +221,19 @@ impl WebChallengeIssuer {
         let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
         let signing_input = format!("{header}.{claims}");
         let signing_start = Instant::now();
-        let result = timeout(SIGNING_TIMEOUT, self.signer.sign(signing_input.as_bytes()))
-            .await
-            .unwrap_or(Err(WebChallengeIssueError::Timeout))
-            .and_then(|der| encode_es256_signature(&der));
+        let result = timeout(
+            SIGNING_TIMEOUT,
+            self.signer.sign(signing_input.as_bytes(), self.algorithm),
+        )
+        .await
+        .unwrap_or(Err(WebChallengeIssueError::Timeout))
+        .and_then(|signature| match self.algorithm {
+            WebChallengeAlgorithm::Es256 => Ok(encode_es256_signature(&signature)?.to_vec()),
+            WebChallengeAlgorithm::MlDsa65 if signature.len() == ML_DSA_65_SIGNATURE_BYTES => {
+                Ok(signature)
+            }
+            WebChallengeAlgorithm::MlDsa65 => Err(WebChallengeIssueError::InvalidSignature),
+        });
         let outcome = result
             .as_ref()
             .map_or_else(WebChallengeIssueError::kind, |_| "success");
@@ -216,8 +265,40 @@ mod tests {
 
     #[async_trait]
     impl WebChallengeSigner for PendingSigner {
-        async fn sign(&self, _: &[u8]) -> Result<Vec<u8>, WebChallengeIssueError> {
+        async fn sign(
+            &self,
+            _: &[u8],
+            _: WebChallengeAlgorithm,
+        ) -> Result<Vec<u8>, WebChallengeIssueError> {
             pending().await
+        }
+    }
+
+    struct MlDsa65Signer(usize);
+
+    #[async_trait]
+    impl WebChallengeSigner for MlDsa65Signer {
+        async fn sign(
+            &self,
+            signing_input: &[u8],
+            algorithm: WebChallengeAlgorithm,
+        ) -> Result<Vec<u8>, WebChallengeIssueError> {
+            assert_eq!(algorithm, WebChallengeAlgorithm::MlDsa65);
+            let (header, _) = std::str::from_utf8(signing_input)
+                .unwrap()
+                .split_once('.')
+                .unwrap();
+            let header: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap();
+            assert_eq!(
+                header,
+                serde_json::json!({
+                    "typ": CHALLENGE_TOKEN_TYPE,
+                    "alg": "ML-DSA-65",
+                    "kid": "key",
+                })
+            );
+            Ok(vec![0xA5; self.0])
         }
     }
 
@@ -246,9 +327,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issues_ml_dsa_65_challenge_with_raw_signature() {
+        let issuer = WebChallengeIssuer::new(
+            "issuer".into(),
+            "key".into(),
+            Arc::new(MlDsa65Signer(3309)),
+            WebChallengeAlgorithm::MlDsa65,
+        );
+        let token = issuer.issue(ChallengeType::Enrollment).await.unwrap();
+        let (_, signature) = token.rsplit_once('.').unwrap();
+        assert_eq!(URL_SAFE_NO_PAD.decode(signature).unwrap(), vec![0xA5; 3309]);
+    }
+
+    #[tokio::test]
+    async fn rejects_ml_dsa_65_signatures_of_incorrect_length() {
+        for length in [3308, 3310] {
+            let issuer = WebChallengeIssuer::new(
+                "issuer".into(),
+                "key".into(),
+                Arc::new(MlDsa65Signer(length)),
+                WebChallengeAlgorithm::MlDsa65,
+            );
+            assert!(matches!(
+                issuer.issue(ChallengeType::Enrollment).await,
+                Err(WebChallengeIssueError::InvalidSignature)
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn signing_saturation_fails_fast_and_cancellation_releases_capacity() {
-        let issuer =
-            WebChallengeIssuer::new("issuer".into(), "key".into(), Arc::new(PendingSigner));
+        let issuer = WebChallengeIssuer::new(
+            "issuer".into(),
+            "key".into(),
+            Arc::new(PendingSigner),
+            WebChallengeAlgorithm::Es256,
+        );
         let _reserved = issuer
             .in_flight
             .try_acquire_many((MAX_IN_FLIGHT_SIGNS - 1) as u32)
