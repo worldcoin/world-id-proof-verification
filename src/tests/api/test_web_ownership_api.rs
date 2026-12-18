@@ -276,6 +276,35 @@ async fn issued_web_enrollment_challenge_binds_the_proof_to_the_nonce_context_an
 }
 
 #[tokio::test]
+async fn ml_dsa_65_challenge_can_be_redeemed_only_once() {
+    let key = openssl::pkey::PKey::private_key_from_seed(
+        None,
+        openssl::pkey::KeyType::ML_DSA_65,
+        None,
+        &[4; 32],
+    )
+    .unwrap();
+    let public_key = key.public_key_to_pem().unwrap();
+    let app = create_web_app(
+        test_config(),
+        deps_with_verifier(
+            Arc::new(TestWebNonceStore::default()),
+            RootVerdict::Valid,
+            Arc::new(BindingVerifier),
+        ),
+        TestWebChallengeSigner(key),
+        &public_key,
+    );
+    let (token, nonce, _) = issue(app.clone(), ChallengeType::Enrollment).await;
+    assert!(token.len() > 4096);
+    let request = request(&token, nonce, WEB_ENROLLMENT_CONTEXT);
+    let bearer = valid_bearer();
+    let response = post_json_authed(app.clone(), VERIFY_PATH, &request, &bearer).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_rejected(post_json_authed(app, VERIFY_PATH, &request, &bearer).await).await;
+}
+
+#[tokio::test]
 async fn redeemed_challenge_is_rejected_before_decoding_proof() {
     let store = Arc::new(TestWebNonceStore::default());
     let app = web_app(RootVerdict::Valid, store.clone());
@@ -343,7 +372,7 @@ async fn expired_claim_is_rejected_after_proof_verification() {
 }
 
 #[tokio::test]
-#[ignore = "requires dedicated AWS credentials and a configured P-256 KMS key"]
+#[ignore = "requires dedicated AWS credentials and a configured P-256 or ML-DSA-65 KMS key"]
 async fn kms_signed_web_challenge_verifies_locally() {
     let issuer = std::env::var("WEB_CHALLENGE_ISSUER")
         .unwrap_or_else(|_| panic!("WEB_CHALLENGE_ISSUER is required"));
@@ -367,7 +396,12 @@ async fn kms_signed_web_challenge_verifies_locally() {
     assert!(aws.region().is_some(), "an AWS region is required");
 
     let signer = KmsWebChallengeSigner::new(aws_sdk_kms::Client::new(&aws), key_id.to_string());
-    let issuer = WebChallengeIssuer::new(issuer, key_id.to_string(), Arc::new(signer));
+    let issuer = WebChallengeIssuer::new(
+        issuer,
+        key_id.to_string(),
+        Arc::new(signer),
+        verifier.signing_algorithm(),
+    );
     let token = issuer
         .issue(ChallengeType::Enrollment)
         .await

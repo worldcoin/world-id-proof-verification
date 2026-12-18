@@ -150,7 +150,12 @@ async fn run(cfg: config::Config) -> Result<()> {
                 let key_id = key_id.to_string();
                 let signer =
                     KmsWebChallengeSigner::new(aws_sdk_kms::Client::new(&aws), key_id.clone());
-                let issuer = WebChallengeIssuer::new(issuer, key_id, Arc::new(signer));
+                let issuer = WebChallengeIssuer::new(
+                    issuer,
+                    key_id,
+                    Arc::new(signer),
+                    verifier.signing_algorithm(),
+                );
                 Ok((Arc::new(issuer), Arc::new(verifier)))
             })
             .await?,

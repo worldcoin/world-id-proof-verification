@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use jsonwebtoken::{decode, errors::ErrorKind, Algorithm, DecodingKey, Validation};
-use openssl::{nid::Nid, pkey::PKey};
+use jsonwebtoken::{crypto, Algorithm, DecodingKey};
+use openssl::{
+    nid::Nid,
+    pkey::{KeyType, PKey, Public},
+    sign::Verifier,
+};
 use serde::Deserialize;
 use thiserror::Error;
 use uuid::Uuid;
@@ -10,10 +14,12 @@ use uuid::Uuid;
 use crate::models::challenge_model::{ChallengeType, Nonce};
 
 use super::web_challenge_issuer::{
-    CHALLENGE_ALGORITHM, CHALLENGE_AUDIENCE, CHALLENGE_TOKEN_TYPE, CHALLENGE_TTL_SECONDS,
+    WebChallengeAlgorithm, CHALLENGE_AUDIENCE, CHALLENGE_TOKEN_TYPE, CHALLENGE_TTL_SECONDS,
+    ML_DSA_65_SIGNATURE_BYTES,
 };
 
-const MAX_TOKEN_BYTES: usize = 4096;
+const MAX_TOKEN_BYTES: usize = 8 * 1024;
+const ES256_SIGNATURE_BYTES: usize = 64;
 const MAX_CLOCK_SKEW_SECONDS: i64 = 60;
 
 #[derive(Debug, Error)]
@@ -28,7 +34,7 @@ pub enum WebChallengeKeyConfigError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    #[error("web challenge key {0} is not a P-256 public key")]
+    #[error("web challenge key {0} is not a P-256 or ML-DSA-65 public key")]
     InvalidKeyAlgorithm(Uuid),
 }
 
@@ -73,7 +79,7 @@ pub struct VerifiedWebChallenge {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProtectedHeader {
-    alg: Algorithm,
+    alg: String,
     kid: Uuid,
     typ: String,
 }
@@ -89,10 +95,45 @@ struct Claims {
     exp: i64,
 }
 
+enum VerificationKey {
+    Es256(DecodingKey),
+    MlDsa65(PKey<Public>),
+}
+
+impl VerificationKey {
+    fn from_pem(kid: Uuid, pem: &str) -> Result<Self, WebChallengeKeyConfigError> {
+        let key = PKey::public_key_from_pem(pem.as_bytes()).map_err(|source| {
+            WebChallengeKeyConfigError::InvalidPublicKey {
+                kid,
+                source: Box::new(source),
+            }
+        })?;
+        if key.is_a(KeyType::ML_DSA_65) {
+            return Ok(Self::MlDsa65(key));
+        }
+        if key.ec_key().ok().and_then(|ec| ec.group().curve_name()) != Some(Nid::X9_62_PRIME256V1) {
+            return Err(WebChallengeKeyConfigError::InvalidKeyAlgorithm(kid));
+        }
+        DecodingKey::from_ec_pem(pem.as_bytes())
+            .map(Self::Es256)
+            .map_err(|source| WebChallengeKeyConfigError::InvalidPublicKey {
+                kid,
+                source: Box::new(source),
+            })
+    }
+
+    fn algorithm(&self) -> WebChallengeAlgorithm {
+        match self {
+            Self::Es256(_) => WebChallengeAlgorithm::Es256,
+            Self::MlDsa65(_) => WebChallengeAlgorithm::MlDsa65,
+        }
+    }
+}
+
 pub struct WebChallengeVerifier {
     issuer: String,
-    keys: HashMap<Uuid, DecodingKey>,
-    validation: Validation,
+    keys: HashMap<Uuid, VerificationKey>,
+    signing_algorithm: WebChallengeAlgorithm,
 }
 
 impl WebChallengeVerifier {
@@ -110,37 +151,22 @@ impl WebChallengeVerifier {
         }
 
         let mut keys = HashMap::with_capacity(2);
-        for (kid, pem) in std::iter::once(signing_key).chain(rotation_key) {
-            let key = PKey::public_key_from_pem(pem.as_bytes()).map_err(|source| {
-                WebChallengeKeyConfigError::InvalidPublicKey {
-                    kid,
-                    source: Box::new(source),
-                }
-            })?;
-            if key.ec_key().ok().and_then(|ec| ec.group().curve_name())
-                != Some(Nid::X9_62_PRIME256V1)
-            {
-                return Err(WebChallengeKeyConfigError::InvalidKeyAlgorithm(kid));
-            }
-            let key = DecodingKey::from_ec_pem(pem.as_bytes()).map_err(|source| {
-                WebChallengeKeyConfigError::InvalidPublicKey {
-                    kid,
-                    source: Box::new(source),
-                }
-            })?;
-            keys.insert(kid, key);
+        let key = VerificationKey::from_pem(signing_key.0, signing_key.1)?;
+        let signing_algorithm = key.algorithm();
+        keys.insert(signing_key.0, key);
+        if let Some((kid, pem)) = rotation_key {
+            keys.insert(kid, VerificationKey::from_pem(kid, pem)?);
         }
 
-        let mut validation = Validation::new(CHALLENGE_ALGORITHM);
-        // The challenge validates its typed claims against the caller's clock.
-        validation.required_spec_claims.clear();
-        validation.validate_exp = false;
-        validation.validate_aud = false;
         Ok(Self {
             issuer: issuer.to_owned(),
             keys,
-            validation,
+            signing_algorithm,
         })
+    }
+
+    pub fn signing_algorithm(&self) -> WebChallengeAlgorithm {
+        self.signing_algorithm
     }
 
     pub fn verify(
@@ -175,10 +201,13 @@ impl WebChallengeVerifier {
         }
         let header: ProtectedHeader =
             serde_json::from_slice(&header).map_err(|_| Error::InvalidHeader)?;
-        if header.alg != CHALLENGE_ALGORITHM || header.typ != CHALLENGE_TOKEN_TYPE {
+        if header.typ != CHALLENGE_TOKEN_TYPE {
             return Err(Error::InvalidHeader);
         }
         let key = self.keys.get(&header.kid).ok_or(Error::UnknownKey)?;
+        if header.alg != key.algorithm().as_str() {
+            return Err(Error::InvalidHeader);
+        }
 
         let claims = URL_SAFE_NO_PAD
             .decode(encoded_claims)
@@ -186,13 +215,28 @@ impl WebChallengeVerifier {
         if !claims.trim_ascii_start().starts_with(b"{") {
             return Err(Error::InvalidClaims);
         }
-        let claims = decode::<Claims>(challenge_token, key, &self.validation)
-            .map_err(|error| match error.kind() {
-                ErrorKind::InvalidSignature => Error::InvalidSignature,
-                ErrorKind::Base64(_) | ErrorKind::InvalidToken => Error::MalformedToken,
-                _ => Error::InvalidClaims,
-            })?
-            .claims;
+        let signature = URL_SAFE_NO_PAD
+            .decode(encoded_signature)
+            .map_err(|_| Error::MalformedToken)?;
+        let message = signing_input.as_bytes();
+        let signature_valid = match key {
+            VerificationKey::Es256(key) => {
+                signature.len() == ES256_SIGNATURE_BYTES
+                    && crypto::verify(encoded_signature, message, key, Algorithm::ES256)
+                        .map_err(|_| Error::InvalidSignature)?
+            }
+            VerificationKey::MlDsa65(key) => {
+                signature.len() == ML_DSA_65_SIGNATURE_BYTES
+                    && Verifier::new_without_digest(key)
+                        .and_then(|mut verifier| verifier.verify_oneshot(&signature, message))
+                        .map_err(|_| Error::InvalidSignature)?
+            }
+        };
+        if !signature_valid {
+            return Err(Error::InvalidSignature);
+        }
+
+        let claims: Claims = serde_json::from_slice(&claims).map_err(|_| Error::InvalidClaims)?;
         if claims.iss != self.issuer
             || claims.aud != CHALLENGE_AUDIENCE
             || claims.challenge_type != ChallengeType::Enrollment
@@ -221,10 +265,11 @@ impl WebChallengeVerifier {
 
 #[cfg(test)]
 mod tests {
-    use jsonwebtoken::{crypto, EncodingKey};
+    use jsonwebtoken::EncodingKey;
     use openssl::{
         ec::{EcGroup, EcKey},
         pkey::Private,
+        sign::Signer,
     };
     use serde_json::{json, Value};
 
@@ -260,13 +305,21 @@ mod tests {
             URL_SAFE_NO_PAD.encode(header),
             URL_SAFE_NO_PAD.encode(claims)
         );
-        let pem = key.private_key_to_pem_pkcs8().unwrap();
-        let signature = crypto::sign(
-            input.as_bytes(),
-            &EncodingKey::from_ec_pem(&pem).unwrap(),
-            Algorithm::ES256,
-        )
-        .unwrap();
+        let signature = if key.is_a(KeyType::ML_DSA_65) {
+            let signature = Signer::new_without_digest(key)
+                .unwrap()
+                .sign_oneshot_to_vec(input.as_bytes())
+                .unwrap();
+            URL_SAFE_NO_PAD.encode(signature)
+        } else {
+            let pem = key.private_key_to_pem_pkcs8().unwrap();
+            crypto::sign(
+                input.as_bytes(),
+                &EncodingKey::from_ec_pem(&pem).unwrap(),
+                Algorithm::ES256,
+            )
+            .unwrap()
+        };
         format!("{input}.{signature}")
     }
 
@@ -313,6 +366,69 @@ mod tests {
     }
 
     #[test]
+    fn verifies_mixed_keys_with_either_algorithm_active() {
+        let es256 = generate_key(Nid::X9_62_PRIME256V1);
+        let ml_dsa =
+            PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[42; 32]).unwrap();
+        let es256_pem = public_pem(&es256);
+        let ml_dsa_pem = public_pem(&ml_dsa);
+        let es256_public = (FIRST_KID, es256_pem.as_str());
+        let ml_dsa_public = (SECOND_KID, ml_dsa_pem.as_str());
+
+        let claims_json = claims().to_string();
+        let es256_token = sign(&es256, &header(FIRST_KID).to_string(), &claims_json);
+        let mut ml_dsa_header = header(SECOND_KID);
+        ml_dsa_header["alg"] = json!("ML-DSA-65");
+        let ml_dsa_token = sign(&ml_dsa, &ml_dsa_header.to_string(), &claims_json);
+        assert!(ml_dsa_token.len() > 4096);
+
+        for (active, rotation, algorithm) in [
+            (es256_public, ml_dsa_public, WebChallengeAlgorithm::Es256),
+            (ml_dsa_public, es256_public, WebChallengeAlgorithm::MlDsa65),
+        ] {
+            let verifier = WebChallengeVerifier::new(ISSUER, active, Some(rotation)).unwrap();
+            assert_eq!(verifier.signing_algorithm(), algorithm);
+            assert_eq!(
+                verifier.verify(&es256_token, NOW).unwrap().nonce,
+                Nonce::ONE
+            );
+            let verified = verifier.verify(&ml_dsa_token, NOW).unwrap();
+            assert_eq!(verified.nonce, Nonce::ONE);
+            assert_eq!(verified.exp, NOW + 3600);
+
+            let mut wrong_alg = ml_dsa_header.clone();
+            wrong_alg["alg"] = json!("ES256");
+            let mut wrong_kid = ml_dsa_header.clone();
+            wrong_kid["kid"] = json!(FIRST_KID);
+            for header in [wrong_alg, wrong_kid] {
+                let token = sign(&ml_dsa, &header.to_string(), &claims_json);
+                assert!(matches!(
+                    verifier.verify(&token, NOW),
+                    Err(WebChallengeVerificationError::InvalidHeader)
+                ));
+            }
+
+            for token in [&es256_token, &ml_dsa_token] {
+                let (input, signature) = token.rsplit_once('.').unwrap();
+                let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+                signature[0] ^= 1;
+                let invalid = format!("{input}.{}", URL_SAFE_NO_PAD.encode(&signature));
+                assert!(matches!(
+                    verifier.verify(&invalid, NOW),
+                    Err(WebChallengeVerificationError::InvalidSignature)
+                ));
+
+                signature.pop();
+                let truncated = format!("{input}.{}", URL_SAFE_NO_PAD.encode(&signature));
+                assert!(matches!(
+                    verifier.verify(&truncated, NOW),
+                    Err(WebChallengeVerificationError::InvalidSignature)
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_ids_and_invalid_pems() {
         let key = generate_key(Nid::X9_62_PRIME256V1);
         let pem = public_pem(&key);
@@ -325,6 +441,7 @@ mod tests {
         for wrong_key in [
             PKey::generate_ed25519().unwrap(),
             generate_key(Nid::SECP384R1),
+            PKey::private_key_from_seed(None, KeyType::ML_DSA_44, None, &[42; 32]).unwrap(),
         ] {
             assert!(matches!(
                 WebChallengeVerifier::new(
@@ -401,7 +518,9 @@ mod tests {
         let valid_header = header(FIRST_KID).to_string();
         let duplicate = format!(r#"{{"alg":"ES256",{}"#, &valid_header[1..]);
         let array = json!(["ES256", FIRST_KID, "world-id-web-challenge-v1+jwt"]);
-        for invalid in [duplicate, array.to_string()] {
+        let mut object_alg = header(FIRST_KID);
+        object_alg["alg"] = json!({"ES256": null});
+        for invalid in [duplicate, array.to_string(), object_alg.to_string()] {
             let token = sign(&key, &invalid, &claims_json);
             assert_eq!(
                 verifier.verify(&token, NOW).unwrap_err().kind(),
