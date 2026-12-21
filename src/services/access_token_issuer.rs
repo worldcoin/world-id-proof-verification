@@ -90,6 +90,7 @@ struct PublicKeyConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Keys {
+    signing_key_alias: Option<String>,
     active: PublicKeyConfig,
     rotation: Option<PublicKeyConfig>,
 }
@@ -142,11 +143,20 @@ impl AccessTokenIssuer {
 
     pub fn new(origin: &str, keys: &str, client: aws_sdk_kms::Client) -> eyre::Result<Self> {
         let keys: Keys = serde_json::from_str(keys).wrap_err("invalid ACCESS_TOKEN_KEYS")?;
-        let key_id = keys.active.kid;
+        let signing_key = match &keys.signing_key_alias {
+            Some(alias) => {
+                ensure!(
+                    alias.starts_with("alias/") && alias.len() > "alias/".len(),
+                    "expected an access-token KMS alias starting with alias/"
+                );
+                alias.clone()
+            }
+            None => keys.active.kid.to_string(),
+        };
         Self::with_signer(
             origin,
             keys,
-            Arc::new(KmsWebChallengeSigner::new(client, key_id.to_string())),
+            Arc::new(KmsWebChallengeSigner::new(client, signing_key)),
         )
     }
 
@@ -312,6 +322,7 @@ mod tests {
         AccessTokenIssuer::with_signer(
             "https://issuer.example",
             Keys {
+                signing_key_alias: None,
                 active: PublicKeyConfig {
                     kid: Uuid::from_u128(42),
                     public_key: String::from_utf8(key.public_key_to_pem().unwrap()).unwrap(),

@@ -45,7 +45,12 @@ async fn access_token_discovery_is_opt_in_and_supports_rotation() {
     for (active, rotation) in [(1, None), (1, Some(2)), (2, Some(1))] {
         let mut deps = mock_deps();
         deps.access_tokens = Some(Arc::new(
-            issuer(json!({"active":key(active), "rotation":rotation.map(key)})).unwrap(),
+            issuer(json!({
+                "signing_key_alias": "alias/enrollment",
+                "active": key(active),
+                "rotation": rotation.map(key)
+            }))
+            .unwrap(),
         ));
         let app = create_app(test_config(), deps);
         let metadata: Value = body_json(get(app.clone(), METADATA).await).await;
@@ -95,6 +100,7 @@ async fn access_token_invalid_keys_are_rejected() {
         .unwrap(),
     );
     assert!(issuer(json!({"active":key(1),"rotation":duplicate_id})).is_err());
+    assert!(issuer(json!({"active":key(1),"signing_key_alias":"alias/"})).is_err());
     assert!(issuer(json!({"active":wrong_algorithm})).is_err());
 }
 

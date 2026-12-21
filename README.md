@@ -30,8 +30,13 @@ Set `ACCESS_TOKEN_ISSUER` to the canonical HTTPS origin without a trailing slash
 dedicated ML-DSA-65 signing key UUID and its public SPKI PEM. For example,
 
 ```json
-{"active":{"kid":"3bf9929e-7261-46ae-aa58-c266b85a2c39","public_key":"-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"}}
+{"signing_key_alias":"alias/world_id_proof_verification_access_token_signing_ml_dsa_65","active":{"kid":"3bf9929e-7261-46ae-aa58-c266b85a2c39","public_key":"-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"}}
 ```
+
+Native staging reads this JSON from `application-config.ACCESS_TOKEN_KEYS`.
+KMS signs using `signing_key_alias` when configured and the active UUID otherwise.
+The JWT and JWKS always use the UUID as `kid`. Keep the alias target in sync
+with the active public key. PVS rejects signatures from a mismatched key.
 
 The native service publishes issuer metadata at `GET /.well-known/oauth-authorization-server`
 and a public key set at `GET /.well-known/jwks.json`. Allow both GET paths through
