@@ -7,6 +7,7 @@ use crate::api::ownership_api::{
 use crate::api::verification_api::verify_proof;
 use crate::cfg::config::{Config, DeploymentType};
 use crate::observability::{log_request, request_span};
+use crate::services::access_token_issuer::AccessTokenIssuer;
 use crate::services::challenge_generator::{DynChallengeGenerator, OsRngChallengeGenerator};
 use crate::services::gateway_service::GatewayService;
 use crate::services::jwt_auth::JwtKeyStore;
@@ -34,6 +35,7 @@ pub struct AppDeps {
     pub gateway: Arc<GatewayService>,
     pub ownership_verifier: DynOwnershipProofVerifier,
     pub jwt_keys: Arc<JwtKeyStore>,
+    pub access_tokens: Option<Arc<AccessTokenIssuer>>,
     pub web: Option<WebDeps>,
 }
 
@@ -117,6 +119,27 @@ impl FromRef<AppState> for OwnershipVerificationState {
     }
 }
 
+async fn access_token_metadata(
+    Extension(issuer): Extension<Arc<AccessTokenIssuer>>,
+) -> impl axum::response::IntoResponse {
+    axum::Json(serde_json::json!({
+        "issuer": issuer.origin(),
+        "jwks_uri": format!("{}/.well-known/jwks.json", issuer.origin()),
+    }))
+}
+
+async fn access_token_jwks(
+    Extension(issuer): Extension<Arc<AccessTokenIssuer>>,
+) -> impl axum::response::IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "public, max-age=300"),
+            (header::CONTENT_TYPE, "application/jwk-set+json"),
+        ],
+        issuer.jwks(),
+    )
+}
+
 /// Builds the axum `Router` for the configured deployment mode.
 ///
 /// Native endpoints
@@ -188,6 +211,15 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
                 "/api/v4/zkp/challenge/{challenge_type}",
                 post(issue_challenge),
             );
+        if let Some(issuer) = deps.access_tokens {
+            app = app
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(access_token_metadata),
+                )
+                .route("/.well-known/jwks.json", get(access_token_jwks))
+                .layer(Extension(issuer));
+        }
         if enable_proof_gen_endpoint {
             let generator: DynProofGenerator = Arc::new(SemaphoreProofGenerator);
             app = app

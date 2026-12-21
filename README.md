@@ -23,6 +23,31 @@ The default deployment mode is `DEPLOYMENT_TYPE=native`.
 | `POST` | `/api/v4/verify` | Verify a v4 ownership proof using a challenge UUID. Requires a [service JWT](#authentication). |
 | `POST` | `/api/v1/gen` | Generate a test proof when `ENABLE_PROOF_GEN_ENDPOINT=true`. |
 
+### Enrollment access-token issuer
+
+Set `ACCESS_TOKEN_ISSUER` to the canonical HTTPS origin without a trailing slash,
+`AWS_REGION` to the KMS region, and `ACCESS_TOKEN_KEYS` to JSON with the
+dedicated ML-DSA-65 signing key UUID and its public SPKI PEM. For example,
+
+```json
+{"active":{"kid":"3bf9929e-7261-46ae-aa58-c266b85a2c39","public_key":"-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"}}
+```
+
+The native service publishes issuer metadata at `GET /.well-known/oauth-authorization-server`
+and a public key set at `GET /.well-known/jwks.json`. Allow both GET paths through
+the issuer proxy. The service builds the key set at startup. Signing requires
+`kms:Sign` with `ML_DSA_SHAKE_256` and `RAW`. The proof exchange supplies a
+verified subject and server-authorized audience and scopes to the issuer.
+
+To rotate keys, add a `rotation` object with the next UUID and PEM. Wait until
+all replicas publish both keys and consumer caches have refreshed (JWKS max-age
+is 300 seconds). Swap the active and rotation objects. Retain the former key for
+at least 300 seconds plus permitted clock skew after its last issuance. To roll
+back during the overlap, swap the objects again and repeat the retention window.
+
+With stage configuration and signing permission, run
+`cargo test --locked --bin world-id-proof-verification kms_signed_access_token_verifies_with_published_jwks -- --ignored`.
+
 ### Semaphore verification
 
 A client submits a proof and an RFC 3339 challenge timestamp. The service
