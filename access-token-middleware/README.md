@@ -17,6 +17,9 @@ scope your route requires, and the request header that carries the token. Use
 `Bearer <jwt>` with `Authorization`. A custom header accepts either a raw
 JWT or `Bearer <jwt>`.
 
+The configured audience can match a JWT's string audience or an entry in its
+audience array.
+
 ```rust
 use axum::{http::header::AUTHORIZATION, middleware, routing::get, Extension, Router};
 use world_id_access_token_middleware::{authenticate, JwtAuth, JwtAuthConfig, VerifiedSubject};

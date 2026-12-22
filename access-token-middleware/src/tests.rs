@@ -301,6 +301,31 @@ async fn requires_bearer_and_validates_signature_and_claims() {
 }
 
 #[tokio::test]
+async fn requires_configured_audience_in_jwt_audience_arrays() {
+    let key = MLDSA65KeyPair::generate().with_key_id(ACTIVE_KID);
+    let jwks = TestJwks::start(&[jwk(&key)]).await;
+    let app = jwks.app(header::AUTHORIZATION);
+
+    for (audiences, scope, expected) in [
+        (&[AUDIENCE][..], SCOPE, StatusCode::OK),
+        (&["other-service", AUDIENCE][..], SCOPE, StatusCode::OK),
+        (&["other-service"][..], SCOPE, StatusCode::UNAUTHORIZED),
+        (&[AUDIENCE][..], "other-scope", StatusCode::FORBIDDEN),
+    ] {
+        let mut claims = claims().with_audiences(audiences.iter().copied().collect());
+        claims.custom["scope"] = json!(scope);
+        let token = sign(&key, claims, TOKEN_TYPE);
+        assert_eq!(
+            request(&app, header::AUTHORIZATION, &format!("Bearer {token}"))
+                .await
+                .status(),
+            expected,
+            "audiences {audiences:?}, scope {scope}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn caches_rotating_keys_and_recovers_after_a_jwks_outage() {
     let active = MLDSA65KeyPair::generate().with_key_id(ACTIVE_KID);
     let next = MLDSA65KeyPair::generate().with_key_id(NEXT_KID);

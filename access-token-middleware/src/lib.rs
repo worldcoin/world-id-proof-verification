@@ -173,8 +173,13 @@ impl AuthState {
             .subject
             .filter(|sub| !sub.trim().is_empty())
             .ok_or(invalid)?;
+        let audience_matches = match claims.audiences.as_ref() {
+            Some(Audiences::AsString(audience)) => audience == &self.audience,
+            Some(Audiences::AsSet(audiences)) => audiences.contains(&self.audience),
+            None => false,
+        };
         if claims.issuer.as_deref() != Some(&self.issuer)
-            || !matches!(claims.audiences, Some(Audiences::AsString(aud)) if aud == self.audience)
+            || !audience_matches
             || starts < issued
             || Clock::now_since_epoch() >= expires
             || expires.as_secs().checked_sub(issued.as_secs()) != Some(TOKEN_LIFETIME_SECS)
