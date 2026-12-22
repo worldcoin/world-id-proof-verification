@@ -47,3 +47,62 @@ Validated against `attested-request` and test middleware `0.1.1`, and
 `worldcoin/attested-proxy@9b42aae0c1818baa03d6189c447af61fa59810d8`.
 Proxy replay storage is disabled: request signatures remain reusable within the
 configured freshness window.
+
+## Access token client
+
+`TokenClient` accepts a `ChallengeType` on each challenge request and signs
+both the challenge and proof exchange without a service JWT. PVS decides which
+stored challenge types can be redeemed at `POST /token` and which grants they
+authorize. The initial server configuration enables only `migration_access`.
+Access challenge names such as `enrollment_access` can be parsed without a client release.
+
+```rust,ignore
+use std::{sync::Arc, time::Duration};
+use world_id_proof_verification_client::{ChallengeType, TokenClient, RetryPolicy, TransportConfig};
+
+let transport = TransportConfig::builder()
+    .host("https://app.stage.orb.worldcoin.org")
+    .timeout(Duration::from_secs(10))
+    .connect_timeout(Duration::from_secs(2))
+    .pool_max_idle_per_host(4)
+    .build()?;
+let retries = RetryPolicy::builder()
+    .max_attempts(3)
+    .initial_backoff(Duration::from_millis(200))
+    .max_backoff(Duration::from_secs(2))
+    .jitter(true)
+    .build()?;
+let client = TokenClient::new(transport, Some(retries))?;
+
+let challenge_type: ChallengeType = "migration_access".parse()?;
+let challenge = client
+    .challenge(challenge_type, &integrity_token, Arc::clone(&signer))
+    .await?;
+let proof = generate_ownership_proof(&challenge).await?;
+let token = client.exchange_token(&challenge, &proof, &integrity_token, signer).await?;
+```
+
+For a single attempt, use `TokenClient::new(transport, None)?`.
+Transport defaults are a 30-second HTTP timeout, a 3-second connection timeout
+and four idle connections per host. The request signer must bound its own work.
+The retry builder defaults to three total attempts, 200 ms initial backoff,
+a 2-second cap and jitter disabled.
+
+With a policy, the client retries only a `503` carrying
+`needs_new_challenge: false` while the challenge remains live. Each attempt signs
+the exact JSON body again. For a fresh challenge, the application owns the delay
+and proof regeneration. A missing response also requires a fresh challenge.
+
+```rust,ignore
+match client.exchange_token(&challenge, &proof, &integrity_token, signer).await {
+    Ok(token) => use_token(token).await,
+    Err(error) if error.needs_new_challenge() => {
+        if let Some(delay) = error.retry_after() {
+            tokio::time::sleep(delay).await;
+        }
+        // Return control to the caller.
+        Err(error)
+    }
+    Err(error) => Err(error),
+}
+```

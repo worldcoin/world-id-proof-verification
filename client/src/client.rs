@@ -65,9 +65,9 @@ pub struct Config {
 /// Why [`Client::challenge`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ChallengeError {
-    #[error("failed to sign the challenge request: {0}")]
+    #[error("failed to sign the attested request: {0}")]
     Signing(#[source] Box<dyn std::error::Error + Send + Sync>),
-    #[error("challenge signing task failed: {0}")]
+    #[error("request signing task failed: {0}")]
     SigningTask(#[source] tokio::task::JoinError),
     #[error("challenge type must be a single path segment")]
     InvalidChallengeType,
@@ -124,20 +124,14 @@ impl Client {
         S: Signer + Send + Sync + 'static,
         S::Error: std::error::Error + Send + Sync + 'static,
     {
-        let url = challenge_url(&self.base_url, challenge_type)?;
-        let request = self.http.post(url).build().map_err(challenge_transport)?;
-        let request = sign_challenge(request, integrity_token, signer).await?;
-        let response = self
-            .http
-            .execute(request)
-            .await
-            .map_err(challenge_transport)?;
-        let status = response.status();
-        let body = response.bytes().await.map_err(challenge_transport)?;
-        if status != StatusCode::CREATED {
-            return Err(ChallengeError::UnexpectedStatus { status });
-        }
-        serde_json::from_slice(&body).map_err(ChallengeError::Decode)
+        request_challenge(
+            &self.http,
+            &self.base_url,
+            challenge_type,
+            integrity_token,
+            signer,
+        )
+        .await
     }
 
     /// `Ok(())` means the verification service accepted the proof.
@@ -166,8 +160,31 @@ impl Client {
     }
 }
 
-// Challenge requests always have an empty body. Hardware signing runs off the async worker.
-async fn sign_challenge<S>(
+pub(crate) async fn request_challenge<S>(
+    http: &reqwest::Client,
+    base_url: &Url,
+    challenge_type: ChallengeType,
+    integrity_token: &str,
+    signer: Arc<S>,
+) -> Result<ChallengeResponse, ChallengeError>
+where
+    S: Signer + Send + Sync + 'static,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    let url = challenge_url(base_url, challenge_type)?;
+    let request = http.post(url).build().map_err(challenge_transport)?;
+    let request = sign_attested(request, integrity_token, signer).await?;
+    let response = http.execute(request).await.map_err(challenge_transport)?;
+    let status = response.status();
+    let body = response.bytes().await.map_err(challenge_transport)?;
+    if status != StatusCode::CREATED {
+        return Err(ChallengeError::UnexpectedStatus { status });
+    }
+    serde_json::from_slice(&body).map_err(ChallengeError::Decode)
+}
+
+// Sign the exact buffered HTTP body off the async worker. Challenges have no body.
+pub(crate) async fn sign_attested<S>(
     mut request: Request,
     token: &str,
     signer: Arc<S>,
@@ -185,7 +202,12 @@ where
             url.authority(),
             url.path(),
             url.query(),
-            b"",
+            match request.body() {
+                None => b"",
+                Some(body) => body.as_bytes().ok_or_else(|| {
+                    ChallengeError::Signing("expected a buffered request body".into())
+                })?,
+            },
         )
         .map_err(|error| ChallengeError::Signing(error.into()))?;
         let signed = sign_request(&canonical, &token, signer.as_ref())
