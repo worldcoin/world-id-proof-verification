@@ -79,6 +79,8 @@ pub enum ChallengeError {
     Connection(#[source] reqwest::Error),
     #[error("world-id-proof-verification returned {status}")]
     UnexpectedStatus { status: StatusCode },
+    #[error("challenge response exceeded the size limit")]
+    ResponseTooLarge,
     #[error("challenge response was not the expected JSON: {0}")]
     Decode(#[source] serde_json::Error),
 }
@@ -176,11 +178,31 @@ where
     let request = sign_attested(request, integrity_token, signer).await?;
     let response = http.execute(request).await.map_err(challenge_transport)?;
     let status = response.status();
-    let body = response.bytes().await.map_err(challenge_transport)?;
     if status != StatusCode::CREATED {
         return Err(ChallengeError::UnexpectedStatus { status });
     }
+    let body = read_attested_response(response)
+        .await
+        .map_err(challenge_transport)?
+        .ok_or(ChallengeError::ResponseTooLarge)?;
     serde_json::from_slice(&body).map_err(ChallengeError::Decode)
+}
+
+// Allow room for the ML-DSA signature, claims and JSON envelope.
+const MAX_ATTESTED_RESPONSE_BYTES: usize = 16 * 1024;
+
+/// Returns None as soon as the response exceeds the limit, even without Content-Length.
+pub(crate) async fn read_attested_response(
+    mut response: reqwest::Response,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_ATTESTED_RESPONSE_BYTES - body.len() {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
 }
 
 // Sign the exact buffered HTTP body off the async worker. Challenges have no body.
@@ -731,6 +753,27 @@ mod tests {
             .unwrap()
         );
         assert!(seen_auth.lock().unwrap().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn challenge_rejects_an_oversized_response_before_decoding() {
+        let (url, server) = serve(Router::new().route(
+            "/api/v4/zkp/challenge/{challenge_type}",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    vec![0; super::MAX_ATTESTED_RESPONSE_BYTES + 1],
+                )
+            }),
+        ))
+        .await;
+
+        let result = client(&url, Duration::from_secs(1))
+            .challenge(ChallengeType::Enrollment, "test-token", test_signer())
+            .await;
+
+        assert!(matches!(result, Err(ChallengeError::ResponseTooLarge)));
         server.abort();
     }
 

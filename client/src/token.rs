@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use crate::client::{ChallengeError, request_challenge, sign_attested};
+use crate::client::{ChallengeError, read_attested_response, request_challenge, sign_attested};
 use api_types::{ChallengeResponse, ChallengeType, TokenError, TokenResponse, VerificationRequest};
 use attested_request::sign::Signer;
 use rand::Rng;
@@ -10,7 +10,7 @@ const TOKEN_PATH: &str = "/token";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("host must be a valid HTTP(S) origin")]
+    #[error("host must be an HTTPS origin or a local HTTP origin")]
     InvalidHost,
     #[error("timeout and connect timeout must be nonzero")]
     InvalidTimeout,
@@ -62,8 +62,12 @@ impl TransportConfigBuilder {
     pub fn build(self) -> Result<TransportConfig, ConfigError> {
         let host = Url::parse(self.host.as_deref().ok_or(ConfigError::InvalidHost)?)
             .map_err(|_| ConfigError::InvalidHost)?;
-        if !matches!(host.scheme(), "http" | "https")
-            || host.host_str().is_none()
+        let name = host.host_str().ok_or(ConfigError::InvalidHost)?;
+        let local = matches!(name, "localhost" | "[::1]")
+            || name
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !(host.scheme() == "https" || (host.scheme() == "http" && local))
             || host.path() != "/"
             || host.query().is_some()
             || host.fragment().is_some()
@@ -166,6 +170,8 @@ pub enum TokenClientError {
         needs_new_challenge: bool,
         retry_after: Option<Duration>,
     },
+    #[error("token response exceeded the size limit")]
+    ResponseTooLarge,
     #[error("PVS returned an invalid response: {0}")]
     Decode(#[from] serde_json::Error),
     #[error("challenge expired before exchange")]
@@ -275,7 +281,9 @@ impl TokenClient {
             let signed = sign_attested(request, integrity_token, Arc::clone(&signer)).await?;
             let response = self.http.execute(signed).await?;
             let status = response.status();
-            let body = response.bytes().await?;
+            let body = read_attested_response(response)
+                .await?
+                .ok_or(TokenClientError::ResponseTooLarge)?;
             if status == StatusCode::OK {
                 return Ok(serde_json::from_slice(&body)?);
             }
@@ -338,6 +346,33 @@ fn response_error(status: StatusCode, body: &[u8]) -> TokenClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_http_is_only_allowed_on_loopback() {
+        for origin in [
+            "https://example.test",
+            "http://localhost:8000",
+            "http://127.0.0.1",
+            "http://[::1]",
+        ] {
+            TransportConfig::builder().host(origin).build().unwrap();
+        }
+        for origin in [
+            "http://example.test",
+            "http://localhost.example.test",
+            "http://192.168.0.1",
+            "http://[::]",
+            "ftp://localhost",
+        ] {
+            assert!(
+                matches!(
+                    TransportConfig::builder().host(origin).build(),
+                    Err(ConfigError::InvalidHost)
+                ),
+                "{origin}"
+            );
+        }
+    }
 
     #[test]
     fn configuration_rejects_invalid_values() {

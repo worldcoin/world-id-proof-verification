@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -20,7 +23,7 @@ use axum::{
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use world_id_proof_verification_client::{
-    ChallengeType, RetryPolicy, TokenClient, TokenClientError, TransportConfig,
+    ChallengeType, RetryPolicy, Signer, TokenClient, TokenClientError, TransportConfig,
 };
 
 #[tokio::test]
@@ -71,14 +74,20 @@ async fn server_decides_whether_an_enrollment_challenge_can_be_redeemed() {
 }
 
 #[tokio::test]
-async fn replayable_failure_retries_with_the_same_signed_body() {
+async fn retry_signs_the_same_proof_again() {
     let server = TestServer::start(&[Reply::Retryable, Reply::Success]).await;
     let client = server.client(Some(short_retry_policy()));
     let challenge = server
         .challenge(&client, "migration_access".parse().unwrap())
         .await;
 
+    let before_exchange = server.signer.calls.load(Ordering::Relaxed);
     let response = server.exchange(&client, &challenge).await.unwrap();
+
+    assert_eq!(
+        server.signer.calls.load(Ordering::Relaxed) - before_exchange,
+        2
+    );
 
     assert_eq!(response.access_token, "signed.token.example");
     let requests = server.requests();
@@ -154,8 +163,26 @@ async fn retry_budget_includes_the_first_attempt() {
     assert_eq!(server.requests().len(), 2);
 }
 
+#[tokio::test]
+async fn oversized_exchange_response_requires_a_new_challenge_without_retrying() {
+    let server = TestServer::start(&[Reply::Oversized]).await;
+    let client = server.client(Some(short_retry_policy()));
+    let challenge = server
+        .challenge(&client, "migration_access".parse().unwrap())
+        .await;
+
+    let Err(error) = server.exchange(&client, &challenge).await else {
+        panic!("oversized response accepted");
+    };
+
+    assert!(matches!(error, TokenClientError::ResponseTooLarge));
+    assert!(error.needs_new_challenge());
+    assert_eq!(server.requests().len(), 1);
+}
+
 #[derive(Clone, Copy)]
 enum Reply {
+    Oversized,
     Success,
     Retryable,
     Consumed,
@@ -194,6 +221,13 @@ async fn exchange(State(state): State<Arc<ServerState>>, body: Bytes) -> (Status
         .get(requests.len() - 1)
         .expect("unexpected exchange attempt");
     match reply {
+        Reply::Oversized => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "msg": "service_unavailable", "needs_new_challenge": false,
+                "padding": "x".repeat(32 * 1024),
+            })),
+        ),
         Reply::Success => (
             StatusCode::OK,
             Json(json!({
@@ -217,9 +251,27 @@ async fn exchange(State(state): State<Arc<ServerState>>, body: Bytes) -> (Status
     }
 }
 
+struct CountingSigner {
+    inner: SoftwareSigner,
+    calls: AtomicUsize,
+}
+
+impl Signer for CountingSigner {
+    type Error = <SoftwareSigner as Signer>::Error;
+
+    fn platform(&self) -> Platform {
+        self.inner.platform()
+    }
+
+    fn sign(&self, hash: &[u8; 32]) -> Result<Vec<u8>, Self::Error> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.sign(hash)
+    }
+}
+
 struct TestServer {
     transport: TransportConfig,
-    signer: Arc<SoftwareSigner>,
+    signer: Arc<CountingSigner>,
     integrity_token: String,
     state: Arc<ServerState>,
     task: JoinHandle<()>,
@@ -247,11 +299,14 @@ impl TestServer {
             .with_state(Arc::clone(&state))
             .layer(AttestedRequestLayer::new(Arc::new(verifier)));
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let signer = Arc::new(SoftwareSigner::new(test_key("device"), Platform::Android));
+        let signer = Arc::new(CountingSigner {
+            inner: SoftwareSigner::new(test_key("device"), Platform::Android),
+            calls: AtomicUsize::new(0),
+        });
         let integrity_token = issuer.mint(&TestClaims::valid(
             "audience",
             Platform::Android,
-            signer.verifying_key(),
+            signer.inner.verifying_key(),
             SystemTime::now(),
         ));
         let transport = TransportConfig::builder()

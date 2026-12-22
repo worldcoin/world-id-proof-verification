@@ -83,6 +83,10 @@ let token = client.exchange_token(&challenge, &proof, &integrity_token, signer).
 ```
 
 For a single attempt, use `TokenClient::new(transport, None)?`.
+Use an HTTPS origin. HTTP is accepted only for localhost and loopback IPs.
+Challenge and token responses are limited to 16 KiB. An oversized exchange
+response requires a new challenge.
+
 Transport defaults are a 30-second HTTP timeout, a 3-second connection timeout
 and four idle connections per host. The request signer must bound its own work.
 The retry builder defaults to three total attempts, 200 ms initial backoff,
