@@ -115,7 +115,7 @@ async fn kms_signed_access_token_verifies_with_published_jwks() {
             .unwrap(),
     );
     let token = issuer
-        .issue(FieldElement::ONE, "interop-test", "test")
+        .issue(FieldElement::ONE, &["interop-test"], "test")
         .await
         .unwrap();
     let mut deps = mock_deps();

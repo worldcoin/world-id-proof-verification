@@ -19,11 +19,41 @@ The default deployment mode is `DEPLOYMENT_TYPE=native`.
 | Method | Route | Purpose |
 |---|---|---|
 | `POST` | `/api/v1/verify` | Verify a Semaphore inclusion proof against a challenge timestamp. |
-| `POST` | `/api/v4/zkp/challenge/{challenge_type}` | Issue a Redis-backed challenge for `enrollment` or `teedi_migration`. See [challenge request signing](#challenge-request-signing). |
+| `POST` | `/api/v4/zkp/challenge/{challenge_type}` | Issue a Redis-backed challenge for `enrollment`, `teedi_migration` or (with issuer enabled) `migration_access`. See [challenge request signing](#challenge-request-signing). |
+| `POST` | `/token` | Exchange a migration access proof for a five-minute bearer token when the native issuer is configured. |
 | `POST` | `/api/v4/verify` | Verify a v4 ownership proof using a challenge UUID. Requires a [service JWT](#authentication). |
 | `POST` | `/api/v1/gen` | Generate a test proof when `ENABLE_PROOF_GEN_ENDPOINT=true`. |
 
-### Enrollment access-token issuer
+### Migration access
+
+Before exposing the native exchange, enforce attestation through `attested-proxy`
+for **both** POSTs below, prevent direct origin access and apply edge request and
+body limits. PVS relies on the proxy for attestation. The default stage values
+do not enable that proxy. No backend service JWT is required for either POST.
+
+1. Request `POST /api/v4/zkp/challenge/migration_access`. Generate the v4 proof
+   with the returned nonce and the context derived from the bytes of
+   `migration_access` using `FieldElement::from_arbitrary_raw_bytes`.
+2. Send `POST /token` with the [native verification envelope](#native-ownership-verification).
+   The stored challenge type selects the grant. PVS checks the proof and root,
+   atomically redeems the challenge and signs only for the redemption winner.
+
+A successful exchange returns `200` with `Cache-Control: no-store` and
+`{"access_token":"<JWT>","token_type":"Bearer","expires_in":300}`.
+The JWT carries the verified subject as lowercase 32-byte hex with a `0x`
+prefix, `"aud":["di-migration-api"]` and `"scope":"migration"`.
+The API authorizes each operation against that subject and scope.
+
+Exchange errors also use `no-store` and include `msg` and `needs_new_challenge`.
+Only retry the same proof after a `503` with `needs_new_challenge: false`
+while the challenge remains live. Correct invalid evidence before resubmitting.
+A wrong challenge type, expiry, replay, uncertain redemption or signing failure
+requires a new challenge and proof. Treat missing responses the same way.
+
+During rollback, block migration challenge and exchange traffic at ingress
+while keeping issuer metadata and JWKS available for outstanding tokens.
+
+### Access-token issuer
 
 Set `ACCESS_TOKEN_ISSUER` to the canonical HTTPS origin without a trailing slash,
 `AWS_REGION` to the KMS region, and `ACCESS_TOKEN_KEYS` to JSON with the

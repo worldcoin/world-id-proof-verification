@@ -21,7 +21,7 @@ use super::web_challenge_issuer::{
 
 const TOKEN_TYPE: &str = "world-id-access-v1+jwt";
 const ALGORITHM: WebChallengeAlgorithm = WebChallengeAlgorithm::MlDsa65;
-const TTL_SECONDS: i64 = 300;
+pub(crate) const TTL_SECONDS: i64 = 300;
 const MAX_IN_FLIGHT_SIGNS: usize = 16;
 const SIGNING_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_KMS_MESSAGE_BYTES: usize = 4096;
@@ -72,7 +72,7 @@ struct ProtectedHeader {
 struct Claims<'a> {
     iss: &'a str,
     sub: FieldElement,
-    aud: &'a str,
+    aud: &'a [&'a str],
     scope: &'a str,
     iat: i64,
     nbf: i64,
@@ -153,14 +153,26 @@ impl AccessTokenIssuer {
             }
             None => keys.active.kid.to_string(),
         };
-        Self::with_signer(
+        Self::from_keys(
             origin,
             keys,
             Arc::new(KmsWebChallengeSigner::new(client, signing_key)),
         )
     }
 
-    fn with_signer(
+    pub fn with_signer(
+        origin: &str,
+        keys: &str,
+        signer: Arc<dyn WebChallengeSigner>,
+    ) -> eyre::Result<Self> {
+        Self::from_keys(
+            origin,
+            serde_json::from_str(keys).wrap_err("invalid ACCESS_TOKEN_KEYS")?,
+            signer,
+        )
+    }
+
+    fn from_keys(
         origin: &str,
         keys: Keys,
         signer: Arc<dyn WebChallengeSigner>,
@@ -198,7 +210,7 @@ impl AccessTokenIssuer {
     pub async fn issue(
         &self,
         subject: FieldElement,
-        audience: &str,
+        audience: &[&str],
         scope: &str,
     ) -> Result<String, AccessTokenIssueError> {
         let start = Instant::now();
@@ -218,13 +230,19 @@ impl AccessTokenIssuer {
     async fn issue_inner(
         &self,
         subject: FieldElement,
-        audience: &str,
+        audience: &[&str],
         scope: &str,
     ) -> Result<String, AccessTokenIssueError> {
-        if audience.len().saturating_add(scope.len()) > MAX_KMS_MESSAGE_BYTES {
+        let grant_len = audience
+            .iter()
+            .fold(scope.len(), |len, aud| len.saturating_add(aud.len()));
+        if grant_len > MAX_KMS_MESSAGE_BYTES {
             return Err(AccessTokenIssueError::MessageTooLarge);
         }
-        if !valid_grant(audience) || !scope.split(' ').all(valid_grant) {
+        if audience.is_empty()
+            || !audience.iter().all(|aud| valid_grant(aud))
+            || !scope.split(' ').all(valid_grant)
+        {
             return Err(AccessTokenIssueError::InvalidGrant);
         }
 
@@ -319,7 +337,7 @@ mod tests {
     }
 
     fn test_issuer(key: PKey<Private>) -> AccessTokenIssuer {
-        AccessTokenIssuer::with_signer(
+        AccessTokenIssuer::from_keys(
             "https://issuer.example",
             Keys {
                 signing_key_alias: None,
@@ -340,7 +358,7 @@ mod tests {
         let subject = FieldElement::from_be_bytes(&[1; 32]).unwrap();
         let before = Utc::now().timestamp();
         let token = issuer
-            .issue(subject, "service", "read write")
+            .issue(subject, &["service", "second"], "read write")
             .await
             .unwrap();
         use jwt_simple::prelude::{MLDSA65PublicKey, MLDSAPublicKeyLike, NoCustomClaims};
@@ -376,7 +394,7 @@ mod tests {
             json!({
                 "iss": "https://issuer.example",
                 "sub": format!("0x{}", "01".repeat(32)),
-                "aud": "service",
+                "aud": ["service", "second"],
                 "scope": "read write",
                 "iat": iat,
                 "nbf": iat,
@@ -391,7 +409,7 @@ mod tests {
         let issuer = test_issuer(test_key(1));
         let oversized = "a".repeat(MAX_KMS_MESSAGE_BYTES);
         assert!(matches!(
-            issuer.issue(FieldElement::ONE, &oversized, "read").await,
+            issuer.issue(FieldElement::ONE, &[&oversized], "read").await,
             Err(AccessTokenIssueError::MessageTooLarge)
         ));
         let _permits = issuer
@@ -399,7 +417,7 @@ mod tests {
             .try_acquire_many(MAX_IN_FLIGHT_SIGNS as u32)
             .unwrap();
         assert!(matches!(
-            issuer.issue(FieldElement::ONE, "service", "read").await,
+            issuer.issue(FieldElement::ONE, &["service"], "read").await,
             Err(AccessTokenIssueError::Busy)
         ));
     }
@@ -408,6 +426,10 @@ mod tests {
     async fn rejects_invalid_grants_and_mismatched_signing_key() {
         let issuer = test_issuer(test_key(2));
         let subject = FieldElement::from_be_bytes(&[1; 32]).unwrap();
+        assert!(matches!(
+            issuer.issue(subject, &[], "read").await,
+            Err(AccessTokenIssueError::InvalidGrant)
+        ));
         for (audience, scope) in [
             ("", "read"),
             ("any service", "read"),
@@ -418,12 +440,12 @@ mod tests {
             ("service", "read\twrite"),
         ] {
             assert!(matches!(
-                issuer.issue(subject, audience, scope).await,
+                issuer.issue(subject, &[audience], scope).await,
                 Err(AccessTokenIssueError::InvalidGrant)
             ));
         }
         assert!(matches!(
-            issuer.issue(subject, "service", "read").await,
+            issuer.issue(subject, &["service"], "read").await,
             Err(AccessTokenIssueError::InvalidSignature)
         ));
     }

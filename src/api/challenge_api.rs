@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::cfg::config::Config;
 use crate::models::challenge_model::{ChallengeType, NonceObject};
 use crate::observability::RequestLogSpan;
+use crate::services::access_token_issuer::AccessTokenIssuer;
 use crate::services::challenge_generator::DynChallengeGenerator;
 use crate::services::nonce_store::{DynNonceStore, NonceStoreError};
 use crate::services::web_challenge_issuer::WebChallengeIssuer;
@@ -27,6 +28,7 @@ pub async fn issue_challenge(
     State(nonce_store): State<DynNonceStore>,
     State(generator): State<DynChallengeGenerator>,
     Extension(request_log): Extension<RequestLogSpan>,
+    issuer: Option<Extension<Arc<AccessTokenIssuer>>>,
     challenge_type: Result<Path<ChallengeType>, PathRejection>,
 ) -> Response {
     let challenge_type = match challenge_type {
@@ -41,6 +43,9 @@ pub async fn issue_challenge(
         }
     };
     request_log.record_challenge_type(challenge_type);
+    if challenge_type == ChallengeType::MigrationAccess && issuer.is_none() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let challenge = generator.generate();
     let ttl = cfg.challenge_ttl;
     let created_at = Utc::now();
@@ -96,6 +101,9 @@ pub async fn issue_web_challenge(
     Path(challenge_type): Path<ChallengeType>,
 ) -> Response {
     request_log.record_challenge_type(challenge_type);
+    if challenge_type == ChallengeType::MigrationAccess {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let response = match issuer.issue(challenge_type).await {
         Ok(challenge_token) => {
             metrics::counter!("web_challenge.issued").increment(1);

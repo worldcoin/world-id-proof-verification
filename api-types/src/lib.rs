@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ChallengeType {
     Enrollment,
+    MigrationAccess,
     #[serde(rename = "teedi_migration")]
     TEEDIMigration,
 }
@@ -23,6 +24,7 @@ impl ChallengeType {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Enrollment => "enrollment",
+            Self::MigrationAccess => "migration_access",
             Self::TEEDIMigration => "teedi_migration",
         }
     }
@@ -51,7 +53,7 @@ pub struct WebChallengeResponse {
     pub challenge_token: String,
 }
 
-/// Body of `POST /api/v4/verify`.
+/// Body of `POST /api/v4/verify` and `POST /token`.
 ///
 /// The freshness nonce and challenge type are not in this body. Both live in
 /// the challenge stored under `challenge_id`. `proof` is standard padded
@@ -61,6 +63,21 @@ pub struct VerificationRequest {
     pub challenge_id: uuid::Uuid,
     pub credential_sub: String,
     pub proof: String,
+}
+
+/// Successful exchange. Avoid deriving Debug on bearer credentials.
+#[derive(Serialize, Deserialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TokenError {
+    pub msg: String,
+    /// False permits reuse if the challenge is still live. The proof may need correction.
+    pub needs_new_challenge: bool,
 }
 
 /// Body of `POST /api/v4/web/verify`. Forward the compact token unchanged.
