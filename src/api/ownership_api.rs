@@ -1,16 +1,20 @@
 use crate::api::bounded_json::BoundedJson;
-use crate::models::challenge_model::ChallengeType;
+use crate::models::challenge_model::{ChallengeType, NonceObject};
 use crate::models::ownership_model::{
     decode_proof, OwnershipProof, OwnershipVerificationMsg, OwnershipVerificationRequest,
     OwnershipVerificationResult, ProofDecodeError,
 };
 use crate::observability::RequestLogSpan;
+use crate::services::access_token_grants::AccessTokenGrants;
+use crate::services::access_token_issuer::{AccessTokenIssuer, TTL_SECONDS};
 use crate::services::gateway_service::GatewayService;
 use crate::services::jwt_auth::AuthenticatedService;
 use crate::services::nonce_store::{DynNonceStore, WebChallengeClaim};
 use crate::services::ownership_proof_verifier::DynOwnershipProofVerifier;
 use crate::services::web_challenge_verifier::WebChallengeVerifier;
-use api_types::{VerificationMsg, WebVerificationRequest, WebVerificationResult};
+use api_types::{
+    TokenError, TokenResponse, VerificationMsg, WebVerificationRequest, WebVerificationResult,
+};
 use axum::{
     extract::State, http::StatusCode, response::IntoResponse, response::Response, Extension, Json,
 };
@@ -104,6 +108,9 @@ fn verification_unavailable() -> OwnershipProofFailure {
 }
 
 enum OwnershipProofFailure {
+    MalformedSubject,
+    ChallengeRejected,
+    RedemptionFailed,
     Decode(ProofDecodeError),
     Oversized(&'static str),
     Rejected,
@@ -116,38 +123,28 @@ impl IntoResponse for OwnershipProofFailure {
             Self::Decode(ProofDecodeError::Base64) => malformed_proof("base64"),
             Self::Decode(ProofDecodeError::Cbor) => malformed_proof("cbor"),
             Self::Oversized(component) => too_large(component),
-            Self::Rejected => rejected(),
-            Self::Unavailable => dependency_unavailable(),
+            Self::MalformedSubject => malformed_subject(),
+            Self::ChallengeRejected | Self::Rejected => rejected(),
+            Self::RedemptionFailed | Self::Unavailable => dependency_unavailable(),
         }
     }
 }
 
-#[instrument(skip_all, fields(challenge_id = %req.challenge_id))]
-pub async fn verify_ownership(
-    State(verification): State<OwnershipVerificationState>,
-    State(nonce_store): State<DynNonceStore>,
-    Extension(request_log): Extension<RequestLogSpan>,
-    // Gates the route: rejects before the body or any dependency is touched.
-    _auth: AuthenticatedService,
-    BoundedJson(req): BoundedJson<OwnershipVerificationRequest>,
-) -> Response {
-    // Destructured up front so the base64 blob is owned by `decode_proof` and
-    // dropped there, rather than living in `req` until the handler returns.
+async fn verify_and_redeem_native<T>(
+    verification: OwnershipVerificationState,
+    nonce_store: DynNonceStore,
+    request_log: RequestLogSpan,
+    req: OwnershipVerificationRequest,
+    authorize: impl FnOnce(&NonceObject) -> Option<T>,
+) -> Result<(FieldElement, T), OwnershipProofFailure> {
     let OwnershipVerificationRequest {
         challenge_id,
         credential_sub,
         proof,
     } = req;
-
-    let credential_sub = match FieldElement::from_str(&credential_sub) {
-        Ok(value) => value,
-        Err(_) => return malformed_subject(),
-    };
-
-    let proof = match decode_bounded_proof(proof) {
-        Ok(proof) => proof,
-        Err(error) => return error.into_response(),
-    };
+    let subject = FieldElement::from_str(&credential_sub)
+        .map_err(|_| OwnershipProofFailure::MalformedSubject)?;
+    let proof = decode_bounded_proof(proof)?;
 
     let nonce_object = match nonce_store.peek(&challenge_id).await {
         Ok(Some(obj)) => obj,
@@ -159,61 +156,147 @@ pub async fn verify_ownership(
             );
             metrics::counter!("ownership_proof.rejected", "error" => "challenge_not_found")
                 .increment(1);
-            return rejected();
+            return Err(OwnershipProofFailure::ChallengeRejected);
         }
-        Err(e) => {
-            error!(stage = "nonce_peek", error_kind = "nonce_peek_failed", error = %e, "nonce store peek failed");
+        Err(error) => {
+            error!(stage = "nonce_peek", error_kind = "nonce_peek_failed", %error, "nonce store peek failed");
             metrics::counter!("ownership_proof.failure", "error" => "nonce_peek_failed")
                 .increment(1);
-            return dependency_unavailable();
+            return Err(OwnershipProofFailure::Unavailable);
         }
     };
-    request_log.record_challenge_type(nonce_object.challenge_type);
-
-    // Only flows participating in the v4 shadow rollout may be verified.
-    if !matches!(
-        nonce_object.challenge_type,
-        ChallengeType::Enrollment | ChallengeType::TEEDIMigration
-    ) {
-        warn!(
-            stage = "challenge_validation", error_kind = "challenge_type_not_supported",
-            stored = ?nonce_object.challenge_type,
-            "challenge type is not supported for ownership verification"
-        );
+    request_log.record_challenge_type(&nonce_object.challenge_type);
+    let Some(authorization) = authorize(&nonce_object) else {
+        warn!(stage = "challenge_validation", error_kind = "challenge_type_not_supported",
+            stored = ?nonce_object.challenge_type, "challenge or grant is not valid for this operation");
         metrics::counter!("ownership_proof.rejected", "error" => "challenge_type_not_supported")
             .increment(1);
-        return rejected();
-    }
-
-    let nonce = nonce_object.nonce;
+        return Err(OwnershipProofFailure::ChallengeRejected);
+    };
     let context =
         FieldElement::from_arbitrary_raw_bytes(nonce_object.challenge_type.as_str().as_bytes());
+    verify_proof(verification, proof, nonce_object.nonce, subject, context).await?;
 
-    if let Err(error) = verify_proof(verification, proof, nonce, credential_sub, context).await {
-        return error.into_response();
-    }
-
-    // Consume nonce only after a successful verification
     match nonce_store.consume(&challenge_id).await {
-        Ok(Some(_)) => {
+        Ok(Some(redeemed)) if redeemed == nonce_object => {
             info!("ownership proof accepted");
             metrics::counter!("ownership_proof.accepted").increment(1);
-            accepted()
+            Ok((subject, authorization))
+        }
+        Ok(Some(_)) => {
+            error!(
+                stage = "nonce_consume",
+                error_kind = "challenge_changed",
+                "challenge changed between lookup and redemption"
+            );
+            metrics::counter!("ownership_proof.failure", "error" => "challenge_changed")
+                .increment(1);
+            Err(OwnershipProofFailure::RedemptionFailed)
         }
         Ok(None) => {
             warn!(
                 stage = "nonce_consume",
                 error_kind = "nonce_not_found_after_verification",
-                "challenge gone at consume: concurrent winner or TTL expiry"
+                "challenge gone at consume"
             );
             metrics::counter!("ownership_proof.rejected", "error" => "nonce_not_found_after_verification").increment(1);
-            rejected()
+            Err(OwnershipProofFailure::ChallengeRejected)
         }
-        Err(e) => {
-            error!(stage = "nonce_consume", error_kind = "nonce_consume_failed", error = %e, "nonce store consume failed after verification");
+        Err(error) => {
+            error!(stage = "nonce_consume", error_kind = "nonce_consume_failed", %error, "nonce store consume failed after verification");
             metrics::counter!("ownership_proof.failure", "error" => "nonce_consume_failed")
                 .increment(1);
-            dependency_unavailable()
+            Err(OwnershipProofFailure::RedemptionFailed)
+        }
+    }
+}
+
+#[instrument(skip_all, fields(challenge_id = %req.challenge_id))]
+pub async fn verify_ownership(
+    State(verification): State<OwnershipVerificationState>,
+    State(nonce_store): State<DynNonceStore>,
+    Extension(request_log): Extension<RequestLogSpan>,
+    _auth: AuthenticatedService,
+    BoundedJson(req): BoundedJson<OwnershipVerificationRequest>,
+) -> Response {
+    match verify_and_redeem_native(verification, nonce_store, request_log, req, |record| {
+        match record.challenge_type {
+            ChallengeType::Enrollment | ChallengeType::TEEDIMigration => Some(()),
+            ChallengeType::Access(_) => None,
+        }
+    })
+    .await
+    {
+        Ok(_) => accepted(),
+        Err(error) => error.into_response(),
+    }
+}
+
+fn token_error(status: StatusCode, needs_new_challenge: bool) -> Response {
+    let msg = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
+        StatusCode::UNAUTHORIZED => "proof_rejected",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        _ => "malformed_request",
+    };
+    metrics::counter!("token_exchange.error", "reason" => msg, "needs_new_challenge" => needs_new_challenge.to_string()).increment(1);
+    (
+        status,
+        Json(TokenError {
+            msg: msg.to_owned(),
+            needs_new_challenge,
+        }),
+    )
+        .into_response()
+}
+
+#[instrument(skip_all)]
+pub async fn exchange_token(
+    State(verification): State<OwnershipVerificationState>,
+    State(nonce_store): State<DynNonceStore>,
+    Extension(issuer): Extension<Arc<AccessTokenIssuer>>,
+    State(grants): State<AccessTokenGrants>,
+    Extension(request_log): Extension<RequestLogSpan>,
+    body: Result<BoundedJson<OwnershipVerificationRequest>, Response>,
+) -> Response {
+    let req = match body {
+        Ok(BoundedJson(req)) => req,
+        Err(response) => return token_error(response.status(), false),
+    };
+    let (subject, grant) =
+        match verify_and_redeem_native(verification, nonce_store, request_log, req, |record| {
+            let grant = grants.get(&record.challenge_type)?;
+            (record.grant_revision.as_deref()? == grant.revision()).then_some(grant)
+        })
+        .await
+        {
+            Ok(subject) => subject,
+            Err(failure) => {
+                let needs_new_challenge = matches!(
+                    failure,
+                    OwnershipProofFailure::ChallengeRejected
+                        | OwnershipProofFailure::RedemptionFailed
+                );
+                return token_error(failure.into_response().status(), needs_new_challenge);
+            }
+        };
+    match issuer.issue_grant(subject, grant).await {
+        Ok(access_token) => {
+            metrics::counter!("token_exchange.success").increment(1);
+            Json(TokenResponse {
+                access_token,
+                token_type: "Bearer".to_owned(),
+                expires_in: TTL_SECONDS as u64,
+            })
+            .into_response()
+        }
+        Err(error) => {
+            error!(
+                stage = "token_sign",
+                error_kind = error.kind(),
+                "token issuance failed after redemption"
+            );
+            token_error(StatusCode::SERVICE_UNAVAILABLE, true)
         }
     }
 }
@@ -245,7 +328,7 @@ pub async fn verify_web_ownership(
         Ok(challenge) => challenge,
         Err(error) => return web_challenge_rejected("web_challenge_validation", error.kind()),
     };
-    request_log.record_challenge_type(ChallengeType::Enrollment);
+    request_log.record_challenge_type(&ChallengeType::Enrollment);
     match nonce_store.is_web_challenge_claimed(challenge.nonce).await {
         Ok(false) => {}
         Ok(true) => return web_challenge_rejected("web_challenge_replay_check", "already_claimed"),

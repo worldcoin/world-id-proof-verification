@@ -9,22 +9,62 @@ use axum::{Json, http::StatusCode, response::IntoResponse, response::Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// The flow a challenge authorizes. New flows add variants; the wire form is the
-/// snake_case name (for example, `"enrollment"` or `"teedi_migration"`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Native access names are extensible. Only the server can authorize a grant.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChallengeType {
     Enrollment,
-    #[serde(rename = "teedi_migration")]
     TEEDIMigration,
+    Access(AccessChallengeType),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AccessChallengeType(String);
+
+impl std::str::FromStr for ChallengeType {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "enrollment" => Ok(Self::Enrollment),
+            "teedi_migration" => Ok(Self::TEEDIMigration),
+            _ if name.len() <= 64
+                && name.ends_with("_access")
+                && name.starts_with(|c: char| c.is_ascii_lowercase())
+                && !name.contains("__")
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') =>
+            {
+                Ok(Self::Access(AccessChallengeType(name.to_owned())))
+            }
+            _ => Err(
+                "expected a verification challenge or a lowercase *_access name of at most 64 bytes",
+            ),
+        }
+    }
 }
 
 impl ChallengeType {
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Enrollment => "enrollment",
             Self::TEEDIMigration => "teedi_migration",
+            Self::Access(name) => &name.0,
         }
+    }
+}
+
+impl Serialize for ChallengeType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ChallengeType {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -51,7 +91,7 @@ pub struct WebChallengeResponse {
     pub challenge_token: String,
 }
 
-/// Body of `POST /api/v4/verify`.
+/// Body of `POST /api/v4/verify` and `POST /token`.
 ///
 /// The freshness nonce and challenge type are not in this body. Both live in
 /// the challenge stored under `challenge_id`. `proof` is standard padded
@@ -61,6 +101,21 @@ pub struct VerificationRequest {
     pub challenge_id: uuid::Uuid,
     pub credential_sub: String,
     pub proof: String,
+}
+
+/// Successful exchange. Avoid deriving Debug on bearer credentials.
+#[derive(Serialize, Deserialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TokenError {
+    pub msg: String,
+    /// False permits reuse if the challenge is still live. The proof may need correction.
+    pub needs_new_challenge: bool,
 }
 
 /// Body of `POST /api/v4/web/verify`. Forward the compact token unchanged.
@@ -112,6 +167,30 @@ impl IntoResponse for crate::VerificationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_challenge_names_are_validated_on_the_wire() {
+        for name in ["migration_access", "future_v2_access"] {
+            let kind = name.parse::<ChallengeType>().unwrap();
+            assert!(matches!(kind, ChallengeType::Access(_)));
+            assert_eq!(serde_json::to_value(&kind).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<ChallengeType>(name.into()).unwrap(),
+                kind
+            );
+        }
+        for name in [
+            "_access",
+            "Mixed_access",
+            "1_access",
+            "a__access",
+            "a/b_access",
+            "unknown",
+            &format!("{}_access", "a".repeat(58)),
+        ] {
+            assert!(serde_json::from_value::<ChallengeType>(name.into()).is_err());
+        }
+    }
 
     #[test]
     fn verification_msgs_use_the_service_wire_names() {

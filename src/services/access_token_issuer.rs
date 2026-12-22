@@ -14,6 +14,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 use world_id_primitives::FieldElement;
 
+use super::access_token_grants::{AccessTokenGrant, AccessTokenGrants};
 use super::web_challenge_issuer::{
     KmsWebChallengeSigner, WebChallengeAlgorithm, WebChallengeIssueError, WebChallengeSigner,
     ML_DSA_65_SIGNATURE_BYTES,
@@ -21,7 +22,7 @@ use super::web_challenge_issuer::{
 
 const TOKEN_TYPE: &str = "world-id-access-v1+jwt";
 const ALGORITHM: WebChallengeAlgorithm = WebChallengeAlgorithm::MlDsa65;
-const TTL_SECONDS: i64 = 300;
+pub(crate) const TTL_SECONDS: i64 = 300;
 const SIGNING_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_KMS_MESSAGE_BYTES: usize = 4096;
 
@@ -68,7 +69,7 @@ struct ProtectedHeader {
 struct Claims<'a> {
     iss: &'a str,
     sub: FieldElement,
-    aud: &'a str,
+    aud: &'a [&'a str],
     scope: &'a str,
     iat: i64,
     nbf: i64,
@@ -148,14 +149,26 @@ impl AccessTokenIssuer {
             }
             None => keys.active.kid.to_string(),
         };
-        Self::with_signer(
+        Self::from_keys(
             origin,
             keys,
             Arc::new(KmsWebChallengeSigner::new(client, signing_key)),
         )
     }
 
-    fn with_signer(
+    pub fn with_signer(
+        origin: &str,
+        keys: &str,
+        signer: Arc<dyn WebChallengeSigner>,
+    ) -> eyre::Result<Self> {
+        Self::from_keys(
+            origin,
+            serde_json::from_str(keys).wrap_err("invalid ACCESS_TOKEN_KEYS")?,
+            signer,
+        )
+    }
+
+    fn from_keys(
         origin: &str,
         keys: Keys,
         signer: Arc<dyn WebChallengeSigner>,
@@ -188,44 +201,33 @@ impl AccessTokenIssuer {
         self.jwks.clone()
     }
 
-    /// Issues a token for the subject and grants already authorized by the caller.
-    pub async fn issue(
-        &self,
-        subject: FieldElement,
-        audience: &str,
-        scope: &str,
-    ) -> Result<String, AccessTokenIssueError> {
-        let start = Instant::now();
-        let result = self.issue_inner(subject, audience, scope).await;
-        let outcome = result
-            .as_ref()
-            .map_or_else(AccessTokenIssueError::kind, |_| "success");
-        metrics::histogram!(
-            "access_token.issuance_duration_seconds",
-            "histogram" => "distribution",
-            "outcome" => outcome,
-        )
-        .record(start.elapsed().as_secs_f64());
-        result
+    /// Check the encoded KMS input for each grant before serving challenges.
+    /// Subject, key ID and token ID have fixed wire lengths.
+    pub fn validate_grants(&self, grants: &AccessTokenGrants) -> eyre::Result<()> {
+        for (kind, grant) in grants.iter() {
+            let audiences: Vec<_> = grant.audiences.iter().map(String::as_str).collect();
+            self.signing_input(FieldElement::ONE, &audiences, &grant.scope, [0; 16])
+                .wrap_err_with(|| format!("invalid access-token grant for {kind}"))?;
+        }
+        Ok(())
     }
 
-    async fn issue_inner(
+    pub(crate) async fn issue_grant(
         &self,
         subject: FieldElement,
-        audience: &str,
-        scope: &str,
+        grant: &AccessTokenGrant,
     ) -> Result<String, AccessTokenIssueError> {
-        if audience.len().saturating_add(scope.len()) > MAX_KMS_MESSAGE_BYTES {
-            return Err(AccessTokenIssueError::MessageTooLarge);
-        }
-        if !valid_grant(audience) || !scope.split(' ').all(valid_grant) {
-            return Err(AccessTokenIssueError::InvalidGrant);
-        }
+        let audiences: Vec<_> = grant.audiences.iter().map(String::as_str).collect();
+        self.issue(subject, &audiences, &grant.scope).await
+    }
 
-        let mut token_id = [0; 16];
-        OsRng
-            .try_fill_bytes(&mut token_id)
-            .map_err(AccessTokenIssueError::Random)?;
+    fn signing_input(
+        &self,
+        subject: FieldElement,
+        audience: &[&str],
+        scope: &str,
+        token_id: [u8; 16],
+    ) -> Result<String, AccessTokenIssueError> {
         let header = ProtectedHeader {
             typ: TOKEN_TYPE,
             alg: ALGORITHM.as_str(),
@@ -248,6 +250,55 @@ impl AccessTokenIssuer {
         if signing_input.len() > MAX_KMS_MESSAGE_BYTES {
             return Err(AccessTokenIssueError::MessageTooLarge);
         }
+
+        Ok(signing_input)
+    }
+
+    /// Issues a token for the subject and grants already authorized by the caller.
+    pub async fn issue(
+        &self,
+        subject: FieldElement,
+        audience: &[&str],
+        scope: &str,
+    ) -> Result<String, AccessTokenIssueError> {
+        let start = Instant::now();
+        let result = self.issue_inner(subject, audience, scope).await;
+        let outcome = result
+            .as_ref()
+            .map_or_else(AccessTokenIssueError::kind, |_| "success");
+        metrics::histogram!(
+            "access_token.issuance_duration_seconds",
+            "histogram" => "distribution",
+            "outcome" => outcome,
+        )
+        .record(start.elapsed().as_secs_f64());
+        result
+    }
+
+    async fn issue_inner(
+        &self,
+        subject: FieldElement,
+        audience: &[&str],
+        scope: &str,
+    ) -> Result<String, AccessTokenIssueError> {
+        let grant_len = audience
+            .iter()
+            .fold(scope.len(), |len, aud| len.saturating_add(aud.len()));
+        if grant_len > MAX_KMS_MESSAGE_BYTES {
+            return Err(AccessTokenIssueError::MessageTooLarge);
+        }
+        if audience.is_empty()
+            || !audience.iter().all(|aud| valid_grant(aud))
+            || !scope.split(' ').all(valid_grant)
+        {
+            return Err(AccessTokenIssueError::InvalidGrant);
+        }
+
+        let mut token_id = [0; 16];
+        OsRng
+            .try_fill_bytes(&mut token_id)
+            .map_err(AccessTokenIssueError::Random)?;
+        let signing_input = self.signing_input(subject, audience, scope, token_id)?;
 
         let signature = timeout(
             SIGNING_TIMEOUT,
@@ -273,7 +324,7 @@ impl AccessTokenIssuer {
     }
 }
 
-fn valid_grant(value: &str) -> bool {
+pub(crate) fn valid_grant(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
@@ -311,7 +362,7 @@ mod tests {
     }
 
     fn test_issuer(key: PKey<Private>) -> AccessTokenIssuer {
-        AccessTokenIssuer::with_signer(
+        AccessTokenIssuer::from_keys(
             "https://issuer.example",
             Keys {
                 signing_key_alias: None,
@@ -332,7 +383,7 @@ mod tests {
         let subject = FieldElement::from_be_bytes(&[1; 32]).unwrap();
         let before = Utc::now().timestamp();
         let token = issuer
-            .issue(subject, "service", "read write")
+            .issue(subject, &["service", "second"], "read write")
             .await
             .unwrap();
         use jwt_simple::prelude::{MLDSA65PublicKey, MLDSAPublicKeyLike, NoCustomClaims};
@@ -368,7 +419,7 @@ mod tests {
             json!({
                 "iss": "https://issuer.example",
                 "sub": format!("0x{}", "01".repeat(32)),
-                "aud": "service",
+                "aud": ["service", "second"],
                 "scope": "read write",
                 "iat": iat,
                 "nbf": iat,
@@ -378,12 +429,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn oversized_configured_grant_is_rejected_before_signing() {
+        let grants = json!({"large_access": {"audiences": ["a".repeat(3000)], "scopes": ["read"]}});
+        let issuer = test_issuer(test_key(1));
+        let error = issuer
+            .validate_grants(&grants.to_string().parse().unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("large_access"));
+    }
+
     #[tokio::test]
     async fn rejects_oversized_signing_input() {
         let issuer = test_issuer(test_key(1));
         let oversized = "a".repeat(MAX_KMS_MESSAGE_BYTES);
         assert!(matches!(
-            issuer.issue(FieldElement::ONE, &oversized, "read").await,
+            issuer.issue(FieldElement::ONE, &[&oversized], "read").await,
             Err(AccessTokenIssueError::MessageTooLarge)
         ));
     }
@@ -391,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_token_requests_can_exceed_sixteen_signatures() {
         let issuer = test_issuer(test_key(1));
-        let requests = (0..17).map(|_| issuer.issue(FieldElement::ONE, "service", "read"));
+        let requests = (0..17).map(|_| issuer.issue(FieldElement::ONE, &["service"], "read"));
 
         for result in futures_util::future::join_all(requests).await {
             result.unwrap();
@@ -402,6 +463,10 @@ mod tests {
     async fn rejects_invalid_grants_and_mismatched_signing_key() {
         let issuer = test_issuer(test_key(2));
         let subject = FieldElement::from_be_bytes(&[1; 32]).unwrap();
+        assert!(matches!(
+            issuer.issue(subject, &[], "read").await,
+            Err(AccessTokenIssueError::InvalidGrant)
+        ));
         for (audience, scope) in [
             ("", "read"),
             ("any service", "read"),
@@ -412,12 +477,12 @@ mod tests {
             ("service", "read\twrite"),
         ] {
             assert!(matches!(
-                issuer.issue(subject, audience, scope).await,
+                issuer.issue(subject, &[audience], scope).await,
                 Err(AccessTokenIssueError::InvalidGrant)
             ));
         }
         assert!(matches!(
-            issuer.issue(subject, "service", "read").await,
+            issuer.issue(subject, &["service"], "read").await,
             Err(AccessTokenIssueError::InvalidSignature)
         ));
     }

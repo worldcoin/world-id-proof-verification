@@ -246,6 +246,7 @@ mod tests {
         NonceObject {
             nonce: Nonce::ONE,
             challenge_type: ChallengeType::Enrollment,
+            grant_revision: None,
             created_at: now,
             expires_at: now + chrono::Duration::seconds(600),
             issuer: "test".to_string(),

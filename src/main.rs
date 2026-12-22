@@ -124,15 +124,18 @@ async fn run(cfg: config::Config) -> Result<()> {
                 cfg.deployment_type == DeploymentType::Native,
                 "access-token signing requires native mode"
             );
-            Some(Arc::new(
-                startup_step(
-                    "access_token_init",
-                    AccessTokenIssuer::from_config(origin, keys),
-                )
-                .await?,
-            ))
+            let issuer = startup_step(
+                "access_token_init",
+                AccessTokenIssuer::from_config(origin, keys),
+            )
+            .await?;
+            issuer.validate_grants(&cfg.access_token_grants)?;
+            Some(Arc::new(issuer))
         }
-        (None, None) => None,
+        (None, None) if cfg.access_token_grants.is_empty() => None,
+        (None, None) => {
+            eyre::bail!("ACCESS_TOKEN_GRANTS requires a configured access-token issuer")
+        }
         _ => eyre::bail!("ACCESS_TOKEN_ISSUER and ACCESS_TOKEN_KEYS must be configured together"),
     };
     let web_challenge = if cfg.deployment_type == DeploymentType::Web {

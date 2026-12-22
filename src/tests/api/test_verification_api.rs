@@ -134,6 +134,7 @@ mod test_verification_endpoint {
         NonceObject {
             nonce: FieldElement::from(123u64),
             challenge_type: ChallengeType::Enrollment,
+            grant_revision: None,
             created_at: now,
             expires_at: now + Duration::seconds(600),
             issuer: "test".to_string(),

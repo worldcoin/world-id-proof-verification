@@ -2,11 +2,12 @@ use crate::api::challenge_api::{issue_challenge, issue_web_challenge};
 use crate::api::generation_api::gen_proof;
 use crate::api::health_api::{health_check, ready_check};
 use crate::api::ownership_api::{
-    verify_ownership, verify_web_ownership, OwnershipVerificationState,
+    exchange_token, verify_ownership, verify_web_ownership, OwnershipVerificationState,
 };
 use crate::api::verification_api::verify_proof;
 use crate::cfg::config::{Config, DeploymentType};
 use crate::observability::{log_request, request_span};
+use crate::services::access_token_grants::AccessTokenGrants;
 use crate::services::access_token_issuer::AccessTokenIssuer;
 use crate::services::challenge_generator::{DynChallengeGenerator, OsRngChallengeGenerator};
 use crate::services::gateway_service::GatewayService;
@@ -58,6 +59,12 @@ pub struct AppState {
     ownership_verifier: DynOwnershipProofVerifier,
     verification_slots: Arc<Semaphore>,
     jwt_keys: Arc<JwtKeyStore>,
+}
+
+impl FromRef<AppState> for AccessTokenGrants {
+    fn from_ref(state: &AppState) -> Self {
+        state.cfg.access_token_grants.clone()
+    }
 }
 
 impl FromRef<AppState> for Config {
@@ -145,6 +152,7 @@ async fn access_token_jwks(
 /// Native endpoints
 ///
 /// * `POST /api/v1/verify` — verify a Semaphore inclusion proof against a challenge.
+/// * `POST /token` — redeem a configured access proof when the issuer is enabled.
 /// * `POST /api/v4/verify` — verify a 4.x ownership proof against a single-use
 ///   challenge. Requires a valid `Authorization: Bearer` JWT (ES256 or ML-DSA-65).
 /// * `POST /api/v4/zkp/challenge/{challenge_type}` — issue a single-use native challenge.
@@ -218,6 +226,18 @@ pub fn create_app(cfg: Config, deps: AppDeps) -> Router {
                     get(access_token_metadata),
                 )
                 .route("/.well-known/jwks.json", get(access_token_jwks))
+                .route(
+                    "/token",
+                    post(exchange_token).layer(axum::middleware::map_response(
+                        |mut response: axum::response::Response| async move {
+                            response.headers_mut().insert(
+                                header::CACHE_CONTROL,
+                                header::HeaderValue::from_static("no-store"),
+                            );
+                            response
+                        },
+                    )),
+                )
                 .layer(Extension(issuer));
         }
         if enable_proof_gen_endpoint {
