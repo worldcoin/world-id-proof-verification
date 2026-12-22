@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use axum::http::{header, StatusCode};
 use axum::{response::Response, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::Utc;
 use openssl::pkey::{KeyType, PKey, Private};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -22,10 +21,11 @@ use world_id_proof::{artifacts::ZkArtifactSource, ProofError, WhirR1CSProof};
 use world_id_proof_verification::{
     app::{create_app, AppDeps},
     models::{
-        challenge_model::{ChallengeId, ChallengeType, NonceObject},
+        challenge_model::{ChallengeId, ChallengeType},
         ownership_model::{CredentialSub, OwnershipProof, OwnershipVerificationRequest},
     },
     services::{
+        access_token_grants::AccessTokenGrants,
         access_token_issuer::AccessTokenIssuer,
         nonce_store::DynNonceStore,
         ownership_proof_verifier::OwnershipProofVerifier,
@@ -34,12 +34,105 @@ use world_id_proof_verification::{
 };
 
 #[tokio::test]
+async fn grants_require_an_issuer_at_startup() {
+    let mut cfg = test_config();
+    cfg.access_token_grants = migration_grants();
+    let error = crate::run(cfg).await.unwrap_err();
+    assert!(error.to_string().contains("ACCESS_TOKEN_GRANTS requires"));
+}
+
+#[tokio::test]
+async fn pre_upgrade_access_challenge_requires_a_new_proof() {
+    let app = TokenApp::new();
+    let id = app.issue_migration().await.challenge_id;
+    let mut record = app.store.consume(&id).await.unwrap().unwrap();
+    record.grant_revision = None;
+    app.store
+        .put(&id, &record, std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let response = app.post_token(&request(id)).await;
+
+    let error = token_error(response, StatusCode::UNAUTHORIZED).await;
+    assert!(error.needs_new_challenge);
+    assert_eq!(app.signer.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_new_configured_access_type_uses_its_grant() {
+    let grants: AccessTokenGrants = r#"{
+            "migration_access":{"audiences":["di-migration-api"],"scopes":["migration"]},
+            "signup_access":{"audiences":["signup-service","audit"],"scopes":["write","read"]}
+        }"#
+    .parse()
+    .unwrap();
+    let app = TokenApp::with_grants(mock_deps(), grants);
+    let challenge = app.issue("signup_access".parse().unwrap()).await;
+
+    let token = app.exchange(&request(challenge.challenge_id)).await;
+
+    let claims = app.signer.verified_claims(&token);
+    assert_eq!(claims.aud, ["audit", "signup-service"]);
+    assert_eq!(claims.scope, "read write");
+}
+
+#[tokio::test]
+async fn unconfigured_access_type_cannot_issue_a_challenge() {
+    let app = TokenApp::new();
+
+    let response = post_empty(app.router.clone(), "/api/v4/zkp/challenge/signup_access").await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(app.signer.calls(), 0);
+}
+
+#[tokio::test]
+async fn removed_grant_rejects_an_existing_challenge() {
+    let store = Arc::new(MockNonceStore::empty());
+    let issued_by = TokenApp::with_store(store.clone());
+    let challenge = issued_by.issue_migration().await;
+    let without_grant = TokenApp::with_grants(
+        deps_with(store, RootVerdict::Valid, true),
+        AccessTokenGrants::default(),
+    );
+
+    let response = without_grant
+        .post_token(&request(challenge.challenge_id))
+        .await;
+
+    let error = token_error(response, StatusCode::UNAUTHORIZED).await;
+    assert!(error.needs_new_challenge);
+    assert!(without_grant.is_stored(&challenge).await);
+    assert_eq!(without_grant.signer.calls(), 0);
+}
+
+#[tokio::test]
+async fn changed_grant_rejects_an_existing_challenge() {
+    let store = Arc::new(MockNonceStore::empty());
+    let issued_by = TokenApp::with_store(store.clone());
+    let challenge = issued_by.issue_migration().await;
+    let changed_grants: AccessTokenGrants =
+        r#"{"migration_access":{"audiences":["di-migration-api"],"scopes":["migration:write"]}}"#
+            .parse()
+            .unwrap();
+    let changed = TokenApp::with_grants(deps_with(store, RootVerdict::Valid, true), changed_grants);
+
+    let response = changed.post_token(&request(challenge.challenge_id)).await;
+
+    let error = token_error(response, StatusCode::UNAUTHORIZED).await;
+    assert!(error.needs_new_challenge);
+    assert!(changed.is_stored(&challenge).await);
+    assert_eq!(changed.signer.calls(), 0);
+}
+
+#[tokio::test]
 async fn exchange_uses_the_issued_nonce_and_migration_context() {
     let verifier = Arc::new(RecordingVerifier::default());
     let mut deps = mock_deps();
     deps.ownership_verifier = verifier.clone();
     let app = TokenApp::with_deps(deps);
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
 
     app.exchange(&request(challenge.challenge_id)).await;
 
@@ -58,7 +151,7 @@ async fn exchange_uses_the_issued_nonce_and_migration_context() {
 #[tokio::test]
 async fn exchange_returns_a_signed_five_minute_bearer_token() {
     let app = TokenApp::new();
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
 
     let token = app.exchange(&request(challenge.challenge_id)).await;
 
@@ -71,7 +164,7 @@ async fn exchange_returns_a_signed_five_minute_bearer_token() {
 #[tokio::test]
 async fn token_subject_is_canonical_even_when_the_input_omits_the_hex_prefix() {
     let app = TokenApp::new();
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
     let mut input = request(challenge.challenge_id);
     input.credential_sub = format!("{:064x}", 42);
 
@@ -84,7 +177,7 @@ async fn token_subject_is_canonical_even_when_the_input_omits_the_hex_prefix() {
 #[tokio::test]
 async fn client_supplied_audience_and_scope_cannot_override_the_migration_grant() {
     let app = TokenApp::new();
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
     let mut input = serde_json::to_value(request(challenge.challenge_id)).unwrap();
     input["aud"] = json!(["other-service"]);
     input["scope"] = json!("enrollment");
@@ -99,7 +192,7 @@ async fn client_supplied_audience_and_scope_cannot_override_the_migration_grant(
 #[tokio::test]
 async fn replay_requires_a_new_challenge_without_signing_again() {
     let app = TokenApp::new();
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
     let input = request(challenge.challenge_id);
     app.exchange(&input).await;
     assert!(!app.is_stored(&challenge).await);
@@ -115,7 +208,7 @@ async fn replay_requires_a_new_challenge_without_signing_again() {
 #[tokio::test]
 async fn concurrent_exchange_only_signs_once() {
     let app = TokenApp::new();
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
     let input = request(challenge.challenge_id);
 
     let (a, b) = futures_util::join!(app.post_token(&input), app.post_token(&input));
@@ -144,7 +237,7 @@ async fn verification_challenges_cannot_issue_tokens() {
 #[tokio::test]
 async fn migration_access_is_rejected_by_existing_verify() {
     let app = TokenApp::new();
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
 
     let response = post_json_authed(
         app.router.clone(),
@@ -183,7 +276,7 @@ async fn gateway_outage_preserves_the_challenge() {
 
 async fn assert_challenge_preserved(deps: AppDeps, status: StatusCode) {
     let app = TokenApp::with_deps(deps);
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
 
     let response = app.post_token(&request(challenge.challenge_id)).await;
 
@@ -196,7 +289,7 @@ async fn assert_challenge_preserved(deps: AppDeps, status: StatusCode) {
 #[tokio::test]
 async fn redis_lookup_failure_allows_retry() {
     let app = TokenApp::with_store(Arc::new(MockNonceStore::failing_peek()));
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
 
     let response = app.post_token(&request(challenge.challenge_id)).await;
 
@@ -207,12 +300,10 @@ async fn redis_lookup_failure_allows_retry() {
 
 #[tokio::test]
 async fn uncertain_redis_redemption_requires_a_new_challenge() {
-    let id = Uuid::new_v4();
-    let store =
-        MockNonceStore::with_failing_consume(id, nonce_object(ChallengeType::MigrationAccess));
-    let app = TokenApp::with_store(Arc::new(store));
+    let app = TokenApp::with_store(Arc::new(MockNonceStore::failing_consume()));
+    let challenge = app.issue_migration().await;
 
-    let response = app.post_token(&request(id)).await;
+    let response = app.post_token(&request(challenge.challenge_id)).await;
 
     let error = token_error(response, StatusCode::SERVICE_UNAVAILABLE).await;
     assert!(error.needs_new_challenge);
@@ -222,7 +313,7 @@ async fn uncertain_redis_redemption_requires_a_new_challenge() {
 #[tokio::test]
 async fn signing_failure_consumes_the_challenge_but_a_fresh_one_works() {
     let app = TokenApp::new();
-    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let challenge = app.issue_migration().await;
     app.signer.fail_next_call();
 
     let response = app.post_token(&request(challenge.challenge_id)).await;
@@ -232,7 +323,7 @@ async fn signing_failure_consumes_the_challenge_but_a_fresh_one_works() {
     assert!(!app.is_stored(&challenge).await);
     assert_eq!(app.signer.calls(), 1);
 
-    let fresh = app.issue(ChallengeType::MigrationAccess).await;
+    let fresh = app.issue_migration().await;
     app.exchange(&request(fresh.challenge_id)).await;
     assert_eq!(app.signer.calls(), 2);
 }
@@ -319,14 +410,24 @@ impl TokenApp {
         Self::with_deps(deps_with(store, RootVerdict::Valid, true))
     }
 
-    fn with_deps(mut deps: AppDeps) -> Self {
+    fn with_deps(deps: AppDeps) -> Self {
+        Self::with_grants(deps, migration_grants())
+    }
+
+    fn with_grants(mut deps: AppDeps, grants: AccessTokenGrants) -> Self {
         let signer = Arc::new(Signer::new());
         deps.access_tokens = Some(Arc::new(signer.issuer()));
+        let mut cfg = test_config();
+        cfg.access_token_grants = grants;
         Self {
             store: deps.nonce_store.clone(),
-            router: create_app(test_config(), deps),
+            router: create_app(cfg, deps),
             signer,
         }
+    }
+
+    async fn issue_migration(&self) -> ChallengeResponse {
+        self.issue("migration_access".parse().unwrap()).await
     }
 
     async fn issue(&self, kind: ChallengeType) -> ChallengeResponse {
@@ -364,15 +465,10 @@ async fn token_error(response: Response, status: StatusCode) -> TokenError {
     body_json(response).await
 }
 
-fn nonce_object(challenge_type: ChallengeType) -> NonceObject {
-    let now = Utc::now();
-    NonceObject {
-        nonce: FieldElement::from(123u64),
-        challenge_type,
-        created_at: now,
-        expires_at: now + chrono::Duration::minutes(10),
-        issuer: "test".into(),
-    }
+fn migration_grants() -> AccessTokenGrants {
+    r#"{"migration_access":{"audiences":["di-migration-api"],"scopes":["migration"]}}"#
+        .parse()
+        .unwrap()
 }
 
 fn request(id: ChallengeId) -> OwnershipVerificationRequest {

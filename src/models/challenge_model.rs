@@ -45,6 +45,9 @@ pub struct Challenge {
 pub struct NonceObject {
     pub nonce: Nonce,
     pub challenge_type: ChallengeType,
+    /// Absent on verification challenges and records written before grants were configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_revision: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub issuer: String,
@@ -75,6 +78,7 @@ mod tests {
         let obj = NonceObject {
             nonce: FieldElement::ONE,
             challenge_type: ChallengeType::Enrollment,
+            grant_revision: None,
             created_at: DateTime::parse_from_rfc3339("2026-07-03T00:00:00Z")
                 .unwrap()
                 .with_timezone(&Utc),

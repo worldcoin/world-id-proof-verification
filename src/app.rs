@@ -7,6 +7,7 @@ use crate::api::ownership_api::{
 use crate::api::verification_api::verify_proof;
 use crate::cfg::config::{Config, DeploymentType};
 use crate::observability::{log_request, request_span};
+use crate::services::access_token_grants::AccessTokenGrants;
 use crate::services::access_token_issuer::AccessTokenIssuer;
 use crate::services::challenge_generator::{DynChallengeGenerator, OsRngChallengeGenerator};
 use crate::services::gateway_service::GatewayService;
@@ -58,6 +59,12 @@ pub struct AppState {
     ownership_verifier: DynOwnershipProofVerifier,
     verification_slots: Arc<Semaphore>,
     jwt_keys: Arc<JwtKeyStore>,
+}
+
+impl FromRef<AppState> for AccessTokenGrants {
+    fn from_ref(state: &AppState) -> Self {
+        state.cfg.access_token_grants.clone()
+    }
 }
 
 impl FromRef<AppState> for Config {
@@ -145,7 +152,7 @@ async fn access_token_jwks(
 /// Native endpoints
 ///
 /// * `POST /api/v1/verify` — verify a Semaphore inclusion proof against a challenge.
-/// * `POST /token` — redeem a migration access proof when the issuer is enabled.
+/// * `POST /token` — redeem a configured access proof when the issuer is enabled.
 /// * `POST /api/v4/verify` — verify a 4.x ownership proof against a single-use
 ///   challenge. Requires a valid `Authorization: Bearer` JWT (ES256 or ML-DSA-65).
 /// * `POST /api/v4/zkp/challenge/{challenge_type}` — issue a single-use native challenge.

@@ -19,17 +19,39 @@ The default deployment mode is `DEPLOYMENT_TYPE=native`.
 | Method | Route | Purpose |
 |---|---|---|
 | `POST` | `/api/v1/verify` | Verify a Semaphore inclusion proof against a challenge timestamp. |
-| `POST` | `/api/v4/zkp/challenge/{challenge_type}` | Issue a Redis-backed challenge for `enrollment`, `teedi_migration` or (with issuer enabled) `migration_access`. See [challenge request signing](#challenge-request-signing). |
-| `POST` | `/token` | Exchange a migration access proof for a five-minute bearer token when the native issuer is configured. |
+| `POST` | `/api/v4/zkp/challenge/{challenge_type}` | Issue a Redis-backed challenge for `enrollment`, `teedi_migration` or a configured `*_access` type. See [challenge request signing](#challenge-request-signing). |
+| `POST` | `/token` | Exchange a configured access proof for a five-minute bearer token when the native issuer is configured. |
 | `POST` | `/api/v4/verify` | Verify a v4 ownership proof using a challenge UUID. Requires a [service JWT](#authentication). |
 | `POST` | `/api/v1/gen` | Generate a test proof when `ENABLE_PROOF_GEN_ENDPOINT=true`. |
+
+### Access grants
+
+`ACCESS_TOKEN_GRANTS` maps native challenge types to permissions. The default
+`{}` disables access challenges while a configured issuer still serves discovery
+and JWKS. Native staging configures one grant.
+
+```json
+{"migration_access":{"audiences":["di-migration-api"],"scopes":["migration"]}}
+```
+
+Names must start with a lowercase ASCII letter, end in `_access` and contain
+at most 64 lowercase letters, digits or single underscores. Each grant requires
+a configured issuer and nonempty lists of distinct audiences and scopes.
+PVS sorts both lists, emits `aud` as an array and joins scopes with spaces.
+Clients select a challenge type. Permissions come exclusively from the server.
+
+PVS stores a fingerprint of the normalized grant with the nonce. Exchange
+requires a new challenge if the fingerprint is absent, the grant changed or
+the grant was removed. Reordering entries preserves outstanding challenges.
+Roll out support to all replicas before enabling a grant. When revoking a
+grant, block the affected traffic until all replicas have the new policy.
+Previously signed tokens remain valid until expiry.
 
 ### Migration access
 
 Before exposing the native exchange, enforce attestation through `attested-proxy`
 for **both** POSTs below, prevent direct origin access and apply edge request and
-body limits. PVS relies on the proxy for attestation. The default stage values
-do not enable that proxy. No backend service JWT is required for either POST.
+body limits. PVS relies on the proxy for attestation. No backend service JWT is required for either POST.
 
 1. Request `POST /api/v4/zkp/challenge/migration_access`. Generate the v4 proof
    with the returned nonce and the context derived from the bytes of
@@ -150,17 +172,7 @@ responsibility and lives outside this service.
 ### Challenge request signing
 
 The default [stage values](deploy/stage/orb-stage-v2-eu-central-1/values-world-id-proof-verification.yaml)
-run without [attested-proxy](https://github.com/worldcoin/attested-proxy/tree/74ddad08e4aec30b1537aecaaaab80c500cd3bdd),
-so unsigned challenge requests remain accepted during client migration.
-After clients have migrated, the proxy can be enabled with the optional
-[attested-proxy Helm overlay](deploy/stage/orb-stage-v2-eu-central-1/examples/values-attested-proxy.yaml).
-Configure ArgoCD to apply the existing base values first, followed by
-`deploy/stage/orb-stage-v2-eu-central-1/examples/values-attested-proxy.yaml` in
-`valueFiles` order. These paths are repository-relative; use the same ArgoCD
-source/path prefix as the existing base values entry. Apply this as a
-values override, not as a standalone manifest, and do not enable it through
-partial manual changes. Remove the overlay from `valueFiles` to disable the
-proxy again.
+enable `attested-proxy` for both challenge issuance and token exchange.
 
 When the proxy is enabled, challenge requests must follow its signing profile,
 using HTTPS authority `app.stage.orb.worldcoin.org`; unsigned requests are rejected.

@@ -28,6 +28,7 @@ mod test_generation_endpoint {
             web_challenge_signing_key_rotation_public_key: None,
             access_token_issuer: None,
             access_token_keys: None,
+            access_token_grants: Default::default(),
             dd_agent_host: "127.0.0.1".to_string(),
             dd_agent_port: "8126".to_string(),
             dd_statsd_port: "8125".to_string(),

@@ -17,7 +17,7 @@ use crate::models::challenge_model::ChallengeType;
 pub struct RequestLogSpan(Span);
 
 impl RequestLogSpan {
-    pub fn record_challenge_type(&self, challenge_type: ChallengeType) {
+    pub fn record_challenge_type(&self, challenge_type: &ChallengeType) {
         self.0.record("challenge_type", challenge_type.as_str());
     }
 }

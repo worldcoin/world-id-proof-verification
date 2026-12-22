@@ -14,6 +14,7 @@ use tokio::{sync::Semaphore, time::timeout};
 use uuid::Uuid;
 use world_id_primitives::FieldElement;
 
+use super::access_token_grants::{AccessTokenGrant, AccessTokenGrants};
 use super::web_challenge_issuer::{
     KmsWebChallengeSigner, WebChallengeAlgorithm, WebChallengeIssueError, WebChallengeSigner,
     ML_DSA_65_SIGNATURE_BYTES,
@@ -206,6 +207,59 @@ impl AccessTokenIssuer {
         self.jwks.clone()
     }
 
+    /// Check the encoded KMS input for each grant before serving challenges.
+    /// Subject, key ID and token ID have fixed wire lengths.
+    pub fn validate_grants(&self, grants: &AccessTokenGrants) -> eyre::Result<()> {
+        for (kind, grant) in grants.iter() {
+            let audiences: Vec<_> = grant.audiences.iter().map(String::as_str).collect();
+            self.signing_input(FieldElement::ONE, &audiences, &grant.scope, [0; 16])
+                .wrap_err_with(|| format!("invalid access-token grant for {kind}"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn issue_grant(
+        &self,
+        subject: FieldElement,
+        grant: &AccessTokenGrant,
+    ) -> Result<String, AccessTokenIssueError> {
+        let audiences: Vec<_> = grant.audiences.iter().map(String::as_str).collect();
+        self.issue(subject, &audiences, &grant.scope).await
+    }
+
+    fn signing_input(
+        &self,
+        subject: FieldElement,
+        audience: &[&str],
+        scope: &str,
+        token_id: [u8; 16],
+    ) -> Result<String, AccessTokenIssueError> {
+        let header = ProtectedHeader {
+            typ: TOKEN_TYPE,
+            alg: ALGORITHM.as_str(),
+            kid: self.key_id,
+        };
+        let iat = Utc::now().timestamp();
+        let claims = Claims {
+            iss: &self.issuer,
+            sub: subject,
+            aud: audience,
+            scope,
+            iat,
+            nbf: iat,
+            exp: iat + TTL_SECONDS,
+            jti: URL_SAFE_NO_PAD.encode(token_id),
+        };
+        let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
+        let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
+        let signing_input = format!("{header}.{claims}");
+        if signing_input.len() > MAX_KMS_MESSAGE_BYTES {
+            return Err(AccessTokenIssueError::MessageTooLarge);
+        }
+
+        Ok(signing_input)
+    }
+
     /// Issues a token for the subject and grants already authorized by the caller.
     pub async fn issue(
         &self,
@@ -254,28 +308,7 @@ impl AccessTokenIssuer {
         OsRng
             .try_fill_bytes(&mut token_id)
             .map_err(AccessTokenIssueError::Random)?;
-        let header = ProtectedHeader {
-            typ: TOKEN_TYPE,
-            alg: ALGORITHM.as_str(),
-            kid: self.key_id,
-        };
-        let iat = Utc::now().timestamp();
-        let claims = Claims {
-            iss: &self.issuer,
-            sub: subject,
-            aud: audience,
-            scope,
-            iat,
-            nbf: iat,
-            exp: iat + TTL_SECONDS,
-            jti: URL_SAFE_NO_PAD.encode(token_id),
-        };
-        let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
-        let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
-        let signing_input = format!("{header}.{claims}");
-        if signing_input.len() > MAX_KMS_MESSAGE_BYTES {
-            return Err(AccessTokenIssueError::MessageTooLarge);
-        }
+        let signing_input = self.signing_input(subject, audience, scope, token_id)?;
 
         let signature = timeout(
             SIGNING_TIMEOUT,
@@ -301,7 +334,7 @@ impl AccessTokenIssuer {
     }
 }
 
-fn valid_grant(value: &str) -> bool {
+pub(crate) fn valid_grant(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
@@ -402,6 +435,16 @@ mod tests {
                 "jti": jti,
             })
         );
+    }
+
+    #[test]
+    fn oversized_configured_grant_is_rejected_before_signing() {
+        let grants = json!({"large_access": {"audiences": ["a".repeat(3000)], "scopes": ["read"]}});
+        let issuer = test_issuer(test_key(1));
+        let error = issuer
+            .validate_grants(&grants.to_string().parse().unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("large_access"));
     }
 
     #[tokio::test]

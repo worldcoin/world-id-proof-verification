@@ -369,10 +369,10 @@ mod tests {
             .unwrap();
 
         let challenge_type = ChallengeType::Enrollment;
-        let mut signing = Box::pin(issuer.issue(challenge_type));
+        let mut signing = Box::pin(issuer.issue(challenge_type.clone()));
         assert!(poll!(&mut signing).is_pending());
         assert!(matches!(
-            poll!(Box::pin(issuer.issue(challenge_type))),
+            poll!(Box::pin(issuer.issue(challenge_type.clone()))),
             Poll::Ready(Err(WebChallengeIssueError::Busy))
         ));
 

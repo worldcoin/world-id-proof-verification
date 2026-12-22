@@ -90,6 +90,7 @@ async fn request_outcome_logs_include_validated_challenge_type() {
         NonceObject {
             nonce: world_id_primitives::FieldElement::from(1u64),
             challenge_type: ChallengeType::TEEDIMigration,
+            grant_revision: None,
             created_at: now,
             expires_at: now + chrono::Duration::minutes(10),
             issuer: "test".to_owned(),

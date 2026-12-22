@@ -1,10 +1,11 @@
 use crate::api::bounded_json::BoundedJson;
-use crate::models::challenge_model::ChallengeType;
+use crate::models::challenge_model::{ChallengeType, NonceObject};
 use crate::models::ownership_model::{
     decode_proof, OwnershipProof, OwnershipVerificationMsg, OwnershipVerificationRequest,
     OwnershipVerificationResult, ProofDecodeError,
 };
 use crate::observability::RequestLogSpan;
+use crate::services::access_token_grants::AccessTokenGrants;
 use crate::services::access_token_issuer::{AccessTokenIssuer, TTL_SECONDS};
 use crate::services::gateway_service::GatewayService;
 use crate::services::jwt_auth::AuthenticatedService;
@@ -129,18 +130,13 @@ impl IntoResponse for OwnershipProofFailure {
     }
 }
 
-enum NativeFlow {
-    Verification,
-    MigrationAccess,
-}
-
-async fn verify_and_redeem_native(
+async fn verify_and_redeem_native<T>(
     verification: OwnershipVerificationState,
     nonce_store: DynNonceStore,
     request_log: RequestLogSpan,
     req: OwnershipVerificationRequest,
-    flow: NativeFlow,
-) -> Result<FieldElement, OwnershipProofFailure> {
+    authorize: impl FnOnce(&NonceObject) -> Option<T>,
+) -> Result<(FieldElement, T), OwnershipProofFailure> {
     let OwnershipVerificationRequest {
         challenge_id,
         credential_sub,
@@ -169,22 +165,14 @@ async fn verify_and_redeem_native(
             return Err(OwnershipProofFailure::Unavailable);
         }
     };
-    request_log.record_challenge_type(nonce_object.challenge_type);
-    let supported = match flow {
-        NativeFlow::Verification => matches!(
-            nonce_object.challenge_type,
-            ChallengeType::Enrollment | ChallengeType::TEEDIMigration
-        ),
-        NativeFlow::MigrationAccess => {
-            nonce_object.challenge_type == ChallengeType::MigrationAccess
-        }
-    };
-    if !supported {
-        warn!(stage = "challenge_validation", error_kind = "challenge_type_not_supported", stored = ?nonce_object.challenge_type, "challenge type is not supported for this operation");
+    request_log.record_challenge_type(&nonce_object.challenge_type);
+    let Some(authorization) = authorize(&nonce_object) else {
+        warn!(stage = "challenge_validation", error_kind = "challenge_type_not_supported",
+            stored = ?nonce_object.challenge_type, "challenge or grant is not valid for this operation");
         metrics::counter!("ownership_proof.rejected", "error" => "challenge_type_not_supported")
             .increment(1);
         return Err(OwnershipProofFailure::ChallengeRejected);
-    }
+    };
     let context =
         FieldElement::from_arbitrary_raw_bytes(nonce_object.challenge_type.as_str().as_bytes());
     verify_proof(verification, proof, nonce_object.nonce, subject, context).await?;
@@ -193,7 +181,7 @@ async fn verify_and_redeem_native(
         Ok(Some(redeemed)) if redeemed == nonce_object => {
             info!("ownership proof accepted");
             metrics::counter!("ownership_proof.accepted").increment(1);
-            Ok(subject)
+            Ok((subject, authorization))
         }
         Ok(Some(_)) => {
             error!(
@@ -231,13 +219,12 @@ pub async fn verify_ownership(
     _auth: AuthenticatedService,
     BoundedJson(req): BoundedJson<OwnershipVerificationRequest>,
 ) -> Response {
-    match verify_and_redeem_native(
-        verification,
-        nonce_store,
-        request_log,
-        req,
-        NativeFlow::Verification,
-    )
+    match verify_and_redeem_native(verification, nonce_store, request_log, req, |record| {
+        match record.challenge_type {
+            ChallengeType::Enrollment | ChallengeType::TEEDIMigration => Some(()),
+            ChallengeType::Access(_) => None,
+        }
+    })
     .await
     {
         Ok(_) => accepted(),
@@ -268,6 +255,7 @@ pub async fn exchange_token(
     State(verification): State<OwnershipVerificationState>,
     State(nonce_store): State<DynNonceStore>,
     Extension(issuer): Extension<Arc<AccessTokenIssuer>>,
+    State(grants): State<AccessTokenGrants>,
     Extension(request_log): Extension<RequestLogSpan>,
     body: Result<BoundedJson<OwnershipVerificationRequest>, Response>,
 ) -> Response {
@@ -275,28 +263,24 @@ pub async fn exchange_token(
         Ok(BoundedJson(req)) => req,
         Err(response) => return token_error(response.status(), false),
     };
-    let subject = match verify_and_redeem_native(
-        verification,
-        nonce_store,
-        request_log,
-        req,
-        NativeFlow::MigrationAccess,
-    )
-    .await
-    {
-        Ok(subject) => subject,
-        Err(failure) => {
-            let needs_new_challenge = matches!(
-                failure,
-                OwnershipProofFailure::ChallengeRejected | OwnershipProofFailure::RedemptionFailed
-            );
-            return token_error(failure.into_response().status(), needs_new_challenge);
-        }
-    };
-    match issuer
-        .issue(subject, &["di-migration-api"], "migration")
+    let (subject, grant) =
+        match verify_and_redeem_native(verification, nonce_store, request_log, req, |record| {
+            let grant = grants.get(&record.challenge_type)?;
+            (record.grant_revision.as_deref()? == grant.revision()).then_some(grant)
+        })
         .await
-    {
+        {
+            Ok(subject) => subject,
+            Err(failure) => {
+                let needs_new_challenge = matches!(
+                    failure,
+                    OwnershipProofFailure::ChallengeRejected
+                        | OwnershipProofFailure::RedemptionFailed
+                );
+                return token_error(failure.into_response().status(), needs_new_challenge);
+            }
+        };
+    match issuer.issue_grant(subject, grant).await {
         Ok(access_token) => {
             metrics::counter!("token_exchange.success").increment(1);
             Json(TokenResponse {
@@ -344,7 +328,7 @@ pub async fn verify_web_ownership(
         Ok(challenge) => challenge,
         Err(error) => return web_challenge_rejected("web_challenge_validation", error.kind()),
     };
-    request_log.record_challenge_type(ChallengeType::Enrollment);
+    request_log.record_challenge_type(&ChallengeType::Enrollment);
     match nonce_store.is_web_challenge_claimed(challenge.nonce).await {
         Ok(false) => {}
         Ok(true) => return web_challenge_rejected("web_challenge_replay_check", "already_claimed"),

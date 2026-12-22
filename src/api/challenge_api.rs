@@ -42,17 +42,28 @@ pub async fn issue_challenge(
             return rejection.into_response();
         }
     };
-    request_log.record_challenge_type(challenge_type);
-    if challenge_type == ChallengeType::MigrationAccess && issuer.is_none() {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
+    let grant_revision = match &challenge_type {
+        ChallengeType::Access(_) => {
+            let Some(grant) = cfg
+                .access_token_grants
+                .get(&challenge_type)
+                .filter(|_| issuer.is_some())
+            else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            Some(grant.revision().to_owned())
+        }
+        ChallengeType::Enrollment | ChallengeType::TEEDIMigration => None,
+    };
+    request_log.record_challenge_type(&challenge_type);
     let challenge = generator.generate();
     let ttl = cfg.challenge_ttl;
     let created_at = Utc::now();
     let expires_at = created_at + chrono::Duration::seconds(ttl.as_secs() as i64);
     let nonce_object = NonceObject {
         nonce: challenge.nonce,
-        challenge_type,
+        challenge_type: challenge_type.clone(),
+        grant_revision,
         created_at,
         expires_at,
         issuer: ISSUER.to_string(),
@@ -100,10 +111,10 @@ pub async fn issue_web_challenge(
     Extension(request_log): Extension<RequestLogSpan>,
     Path(challenge_type): Path<ChallengeType>,
 ) -> Response {
-    request_log.record_challenge_type(challenge_type);
-    if challenge_type == ChallengeType::MigrationAccess {
+    if matches!(challenge_type, ChallengeType::Access(_)) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    request_log.record_challenge_type(&challenge_type);
     let response = match issuer.issue(challenge_type).await {
         Ok(challenge_token) => {
             metrics::counter!("web_challenge.issued").increment(1);
