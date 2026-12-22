@@ -20,6 +20,7 @@ COPY ./src /code/src
 # needs these manifests to load the workspace.
 COPY ./api-types /code/api-types
 COPY ./client /code/client
+COPY ./access-token-middleware /code/access-token-middleware
 COPY Cargo.toml /code
 COPY Cargo.lock /code
 

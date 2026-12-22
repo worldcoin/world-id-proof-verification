@@ -13,6 +13,11 @@
 !client/Cargo.toml
 !client/src/
 !client/src/**
+!access-token-middleware/
+!access-token-middleware/Cargo.toml
+!access-token-middleware/README.md
+!access-token-middleware/src/
+!access-token-middleware/src/**
 
 # Keep local configuration and credentials out even inside source directories.
 **/.env
