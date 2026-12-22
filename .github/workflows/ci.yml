@@ -147,13 +147,13 @@ jobs:
         uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2.9.1
 
       - name: Check formatting
-        run: cargo fmt -p api-types -p world-id-proof-verification-client -- --check
+        run: cargo fmt -p api-types -p world-id-proof-verification-client -p world-id-access-token-middleware -- --check
 
       - name: Run clippy
-        run: cargo clippy --locked --all-targets -p api-types -p world-id-proof-verification-client -- -D warnings
+        run: cargo clippy --locked --all-targets -p api-types -p world-id-proof-verification-client -p world-id-access-token-middleware -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked --all-targets -p api-types -p world-id-proof-verification-client
+        run: cargo test --locked --all-targets -p api-types -p world-id-proof-verification-client -p world-id-access-token-middleware
 
   audit:
     name: Audit dependencies

@@ -98,6 +98,7 @@ world-id-proof = { version = "=0.22.0", features = ["embed-noir-artifacts"] }
 # The root package stays the deployable service. `api-types` is the shared HTTP
 # contract. `world-id-proof-verification-client` is the World ID 4.x
 # ownership-proof client that callers (for example the migration API) use to
-# talk to `POST /api/v4/verify`.
-members = [".", "api-types", "client"]
+# talk to `POST /api/v4/verify`. The access-token middleware is for services
+# that consume enrollment tokens issued by this service.
+members = [".", "api-types", "client", "access-token-middleware"]
 resolver = "2"
