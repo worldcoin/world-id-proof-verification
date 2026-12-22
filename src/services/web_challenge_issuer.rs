@@ -11,7 +11,6 @@ use openssl::ecdsa::EcdsaSig;
 use rand::rngs::OsRng;
 use serde::Serialize;
 use thiserror::Error;
-use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tracing::instrument::WithSubscriber;
 
@@ -21,7 +20,6 @@ pub(super) const CHALLENGE_TTL_SECONDS: i64 = 3600;
 pub(super) const CHALLENGE_TOKEN_TYPE: &str = "world-id-web-challenge-v1+jwt";
 pub(super) const CHALLENGE_AUDIENCE: &str = "web-face-signup-service";
 pub(super) const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
-const MAX_IN_FLIGHT_SIGNS: usize = 16;
 const SIGNING_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -41,8 +39,6 @@ impl WebChallengeAlgorithm {
 
 #[derive(Debug, Error)]
 pub enum WebChallengeIssueError {
-    #[error("web challenge signing capacity exhausted")]
-    Busy,
     #[error("web challenge signing timed out")]
     Timeout,
     #[error("KMS Sign failed (HTTP status: {http_status:?})")]
@@ -56,7 +52,6 @@ pub enum WebChallengeIssueError {
 impl WebChallengeIssueError {
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Busy => "busy",
             Self::Timeout => "timeout",
             Self::Kms { .. } => "kms",
             Self::InvalidSignature => "invalid_signature",
@@ -67,7 +62,7 @@ impl WebChallengeIssueError {
     pub fn is_unavailable(&self) -> bool {
         matches!(
             self,
-            Self::Busy | Self::Timeout | Self::Kms { .. } | Self::InvalidSignature
+            Self::Timeout | Self::Kms { .. } | Self::InvalidSignature
         )
     }
 }
@@ -175,7 +170,6 @@ pub struct WebChallengeIssuer {
     key_id: String,
     signer: Arc<dyn WebChallengeSigner>,
     algorithm: WebChallengeAlgorithm,
-    in_flight: Semaphore,
 }
 
 impl WebChallengeIssuer {
@@ -190,7 +184,6 @@ impl WebChallengeIssuer {
             key_id,
             signer,
             algorithm,
-            in_flight: Semaphore::new(MAX_IN_FLIGHT_SIGNS),
         }
     }
 
@@ -198,11 +191,6 @@ impl WebChallengeIssuer {
         &self,
         challenge_type: ChallengeType,
     ) -> Result<String, WebChallengeIssueError> {
-        let _permit = self
-            .in_flight
-            .try_acquire()
-            .map_err(|_| WebChallengeIssueError::Busy)?;
-
         let header = ProtectedHeader {
             typ: CHALLENGE_TOKEN_TYPE,
             alg: self.algorithm.as_str(),
@@ -254,7 +242,7 @@ impl WebChallengeIssuer {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::pending, task::Poll};
+    use std::future::pending;
 
     use futures_util::poll;
     use openssl::bn::BigNum;
@@ -356,27 +344,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signing_saturation_fails_fast_and_cancellation_releases_capacity() {
+    async fn concurrent_web_challenges_can_exceed_sixteen_signatures() {
         let issuer = WebChallengeIssuer::new(
             "issuer".into(),
             "key".into(),
             Arc::new(PendingSigner),
             WebChallengeAlgorithm::Es256,
         );
-        let _reserved = issuer
-            .in_flight
-            .try_acquire_many((MAX_IN_FLIGHT_SIGNS - 1) as u32)
-            .unwrap();
+        let mut requests: Vec<_> = (0..17)
+            .map(|_| Box::pin(issuer.issue(ChallengeType::Enrollment)))
+            .collect();
 
-        let challenge_type = ChallengeType::Enrollment;
-        let mut signing = Box::pin(issuer.issue(challenge_type.clone()));
-        assert!(poll!(&mut signing).is_pending());
-        assert!(matches!(
-            poll!(Box::pin(issuer.issue(challenge_type.clone()))),
-            Poll::Ready(Err(WebChallengeIssueError::Busy))
-        ));
-
-        drop(signing);
-        assert!(poll!(Box::pin(issuer.issue(challenge_type))).is_pending());
+        for request in &mut requests {
+            assert!(poll!(request).is_pending());
+        }
     }
 }

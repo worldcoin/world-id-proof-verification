@@ -10,7 +10,7 @@ use openssl::sign::Verifier;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::time::timeout;
 use uuid::Uuid;
 use world_id_primitives::FieldElement;
 
@@ -23,7 +23,6 @@ use super::web_challenge_issuer::{
 const TOKEN_TYPE: &str = "world-id-access-v1+jwt";
 const ALGORITHM: WebChallengeAlgorithm = WebChallengeAlgorithm::MlDsa65;
 pub(crate) const TTL_SECONDS: i64 = 300;
-const MAX_IN_FLIGHT_SIGNS: usize = 16;
 const SIGNING_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_KMS_MESSAGE_BYTES: usize = 4096;
 
@@ -33,8 +32,6 @@ pub enum AccessTokenIssueError {
     InvalidGrant,
     #[error("access token signing input exceeds the KMS limit")]
     MessageTooLarge,
-    #[error("access token signing capacity exhausted")]
-    Busy,
     #[error("access token signing timed out")]
     Timeout,
     #[error("access token KMS signing failed")]
@@ -52,7 +49,6 @@ impl AccessTokenIssueError {
         match self {
             Self::InvalidGrant => "invalid_grant",
             Self::MessageTooLarge => "message_too_large",
-            Self::Busy => "busy",
             Self::Timeout => "timeout",
             Self::Sign(error) => error.kind(),
             Self::InvalidSignature => "invalid_signature",
@@ -122,7 +118,6 @@ pub struct AccessTokenIssuer {
     key_id: Uuid,
     signer: Arc<dyn WebChallengeSigner>,
     public_key: PKey<Public>,
-    in_flight: Semaphore,
 }
 
 impl AccessTokenIssuer {
@@ -195,7 +190,6 @@ impl AccessTokenIssuer {
             key_id,
             signer,
             public_key,
-            in_flight: Semaphore::new(MAX_IN_FLIGHT_SIGNS),
         })
     }
 
@@ -300,10 +294,6 @@ impl AccessTokenIssuer {
             return Err(AccessTokenIssueError::InvalidGrant);
         }
 
-        let _permit = self
-            .in_flight
-            .try_acquire()
-            .map_err(|_| AccessTokenIssueError::Busy)?;
         let mut token_id = [0; 16];
         OsRng
             .try_fill_bytes(&mut token_id)
@@ -358,6 +348,8 @@ mod tests {
             algorithm: WebChallengeAlgorithm,
         ) -> Result<Vec<u8>, WebChallengeIssueError> {
             assert_eq!(algorithm, ALGORITHM);
+            // Let concurrent requests enter the signer before any signature completes.
+            tokio::task::yield_now().await;
             Ok(Signer::new_without_digest(&self.0)
                 .unwrap()
                 .sign_oneshot_to_vec(signing_input)
@@ -448,21 +440,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_token_signing_sheds_load_and_bounds_message_size() {
+    async fn rejects_oversized_signing_input() {
         let issuer = test_issuer(test_key(1));
         let oversized = "a".repeat(MAX_KMS_MESSAGE_BYTES);
         assert!(matches!(
             issuer.issue(FieldElement::ONE, &[&oversized], "read").await,
             Err(AccessTokenIssueError::MessageTooLarge)
         ));
-        let _permits = issuer
-            .in_flight
-            .try_acquire_many(MAX_IN_FLIGHT_SIGNS as u32)
-            .unwrap();
-        assert!(matches!(
-            issuer.issue(FieldElement::ONE, &["service"], "read").await,
-            Err(AccessTokenIssueError::Busy)
-        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_token_requests_can_exceed_sixteen_signatures() {
+        let issuer = test_issuer(test_key(1));
+        let requests = (0..17).map(|_| issuer.issue(FieldElement::ONE, &["service"], "read"));
+
+        for result in futures_util::future::join_all(requests).await {
+            result.unwrap();
+        }
     }
 
     #[tokio::test]

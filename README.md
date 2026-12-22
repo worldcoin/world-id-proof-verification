@@ -105,6 +105,9 @@ back during the overlap, swap the objects again and repeat the retention window.
 With stage configuration and signing permission, run
 `cargo test --locked --bin world-id-proof-verification kms_signed_access_token_verifies_with_published_jwks -- --ignored`.
 
+Rust services can validate these tokens with the
+[Axum access-token middleware](access-token-middleware/README.md).
+
 ### Semaphore verification
 
 A client submits a proof and an RFC 3339 challenge timestamp. The service
