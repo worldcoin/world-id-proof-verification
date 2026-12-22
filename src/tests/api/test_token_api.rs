@@ -1,18 +1,21 @@
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, OnceLock,
 };
 
 use crate::tests::support::{
-    body_json, deps_with, encode_proof, post_empty, post_json, post_json_authed, test_config,
-    valid_bearer, MockNonceStore, RootVerdict,
+    body_json, deps_with, encode_proof, mock_deps, post_empty, post_json, post_json_authed,
+    test_config, valid_bearer, MockNonceStore, RootVerdict,
 };
+use api_types::{ChallengeResponse, TokenError, TokenResponse};
 use async_trait::async_trait;
 use axum::http::{header, StatusCode};
+use axum::{response::Response, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use openssl::pkey::{KeyType, PKey, Private};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 use world_id_primitives::FieldElement;
 use world_id_proof::{artifacts::ZkArtifactSource, ProofError, WhirR1CSProof};
@@ -24,75 +27,341 @@ use world_id_proof_verification::{
     },
     services::{
         access_token_issuer::AccessTokenIssuer,
-        nonce_store::NonceStore,
+        nonce_store::DynNonceStore,
         ownership_proof_verifier::OwnershipProofVerifier,
         web_challenge_issuer::{WebChallengeAlgorithm, WebChallengeIssueError, WebChallengeSigner},
     },
 };
 
-struct ExpectedVerifier(OnceLock<FieldElement>);
-impl OwnershipProofVerifier for ExpectedVerifier {
-    fn verify(
-        &self,
-        _proof: &OwnershipProof,
-        nonce: FieldElement,
-        subject: CredentialSub,
-        context: FieldElement,
-        _artifacts: &dyn ZkArtifactSource,
-    ) -> Result<(), ProofError> {
-        self.0.set(nonce).unwrap();
-        assert_eq!(subject, FieldElement::from(7u64));
-        assert_eq!(
-            context,
-            FieldElement::from_arbitrary_raw_bytes(b"migration_access")
-        );
-        Ok(())
+#[tokio::test]
+async fn exchange_uses_the_issued_nonce_and_migration_context() {
+    let verifier = Arc::new(RecordingVerifier::default());
+    let mut deps = mock_deps();
+    deps.ownership_verifier = verifier.clone();
+    let app = TokenApp::with_deps(deps);
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+
+    app.exchange(&request(challenge.challenge_id)).await;
+
+    let inputs = verifier
+        .inputs
+        .get()
+        .expect("proof verification was skipped");
+    assert_eq!(inputs.nonce.to_string(), challenge.nonce);
+    assert_eq!(inputs.subject, FieldElement::from(7u64));
+    assert_eq!(
+        inputs.context,
+        FieldElement::from_arbitrary_raw_bytes(b"migration_access")
+    );
+}
+
+#[tokio::test]
+async fn exchange_returns_a_signed_five_minute_bearer_token() {
+    let app = TokenApp::new();
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+
+    let token = app.exchange(&request(challenge.challenge_id)).await;
+
+    assert_eq!(token.token_type, "Bearer");
+    assert_eq!(token.expires_in, 300);
+    let claims = app.signer.verified_claims(&token);
+    assert_eq!(claims.exp - claims.iat, 300);
+}
+
+#[tokio::test]
+async fn token_subject_is_canonical_even_when_the_input_omits_the_hex_prefix() {
+    let app = TokenApp::new();
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let mut input = request(challenge.challenge_id);
+    input.credential_sub = format!("{:064x}", 42);
+
+    let token = app.exchange(&input).await;
+
+    let claims = app.signer.verified_claims(&token);
+    assert_eq!(claims.sub, format!("0x{:064x}", 42));
+}
+
+#[tokio::test]
+async fn client_supplied_audience_and_scope_cannot_override_the_migration_grant() {
+    let app = TokenApp::new();
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let mut input = serde_json::to_value(request(challenge.challenge_id)).unwrap();
+    input["aud"] = json!(["other-service"]);
+    input["scope"] = json!("enrollment");
+
+    let token = app.exchange(&input).await;
+
+    let claims = app.signer.verified_claims(&token);
+    assert_eq!(claims.aud, ["di-migration-api"]);
+    assert_eq!(claims.scope, "migration");
+}
+
+#[tokio::test]
+async fn replay_requires_a_new_challenge_without_signing_again() {
+    let app = TokenApp::new();
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let input = request(challenge.challenge_id);
+    app.exchange(&input).await;
+    assert!(!app.is_stored(&challenge).await);
+    assert_eq!(app.signer.calls(), 1);
+
+    let replay = app.post_token(&input).await;
+
+    let error = token_error(replay, StatusCode::UNAUTHORIZED).await;
+    assert!(error.needs_new_challenge);
+    assert_eq!(app.signer.calls(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_exchange_only_signs_once() {
+    let app = TokenApp::new();
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    let input = request(challenge.challenge_id);
+
+    let (a, b) = futures_util::join!(app.post_token(&input), app.post_token(&input));
+
+    let statuses = [a.status(), b.status()];
+    assert!(statuses.contains(&StatusCode::OK));
+    assert!(statuses.contains(&StatusCode::UNAUTHORIZED));
+    assert_eq!(app.signer.calls(), 1);
+}
+
+#[tokio::test]
+async fn verification_challenges_cannot_issue_tokens() {
+    for kind in [ChallengeType::Enrollment, ChallengeType::TEEDIMigration] {
+        let app = TokenApp::new();
+        let challenge = app.issue(kind).await;
+
+        let response = app.post_token(&request(challenge.challenge_id)).await;
+
+        let error = token_error(response, StatusCode::UNAUTHORIZED).await;
+        assert!(error.needs_new_challenge);
+        assert!(app.is_stored(&challenge).await);
+        assert_eq!(app.signer.calls(), 0);
     }
 }
 
-struct Signer {
-    key: PKey<Private>,
-    calls: AtomicUsize,
-    fail: bool,
+#[tokio::test]
+async fn migration_access_is_rejected_by_existing_verify() {
+    let app = TokenApp::new();
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+
+    let response = post_json_authed(
+        app.router.clone(),
+        "/api/v4/verify",
+        &request(challenge.challenge_id),
+        &valid_bearer(),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(app.is_stored(&challenge).await);
 }
 
-#[async_trait]
-impl WebChallengeSigner for Signer {
-    async fn sign(
-        &self,
-        input: &[u8],
-        _algorithm: WebChallengeAlgorithm,
-    ) -> Result<Vec<u8>, WebChallengeIssueError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail {
-            return Err(WebChallengeIssueError::Kms {
-                http_status: Some(503),
-            });
+#[tokio::test]
+async fn invalid_proof_preserves_the_challenge() {
+    let mut deps = mock_deps();
+    deps.ownership_verifier = Arc::new(crate::tests::support::MockOwnershipVerifier::new(false));
+    assert_challenge_preserved(deps, StatusCode::UNAUTHORIZED).await;
+}
+
+#[tokio::test]
+async fn unaccepted_root_preserves_the_challenge() {
+    let deps = deps_with(
+        Arc::new(MockNonceStore::empty()),
+        RootVerdict::Invalid,
+        true,
+    );
+    assert_challenge_preserved(deps, StatusCode::UNAUTHORIZED).await;
+}
+
+#[tokio::test]
+async fn gateway_outage_preserves_the_challenge() {
+    let deps = deps_with(Arc::new(MockNonceStore::empty()), RootVerdict::Error, true);
+    assert_challenge_preserved(deps, StatusCode::SERVICE_UNAVAILABLE).await;
+}
+
+async fn assert_challenge_preserved(deps: AppDeps, status: StatusCode) {
+    let app = TokenApp::with_deps(deps);
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+
+    let response = app.post_token(&request(challenge.challenge_id)).await;
+
+    let error = token_error(response, status).await;
+    assert!(!error.needs_new_challenge);
+    assert!(app.is_stored(&challenge).await);
+    assert_eq!(app.signer.calls(), 0);
+}
+
+#[tokio::test]
+async fn redis_lookup_failure_allows_retry() {
+    let app = TokenApp::with_store(Arc::new(MockNonceStore::failing_peek()));
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+
+    let response = app.post_token(&request(challenge.challenge_id)).await;
+
+    let error = token_error(response, StatusCode::SERVICE_UNAVAILABLE).await;
+    assert!(!error.needs_new_challenge);
+    assert_eq!(app.signer.calls(), 0);
+}
+
+#[tokio::test]
+async fn uncertain_redis_redemption_requires_a_new_challenge() {
+    let id = Uuid::new_v4();
+    let store =
+        MockNonceStore::with_failing_consume(id, nonce_object(ChallengeType::MigrationAccess));
+    let app = TokenApp::with_store(Arc::new(store));
+
+    let response = app.post_token(&request(id)).await;
+
+    let error = token_error(response, StatusCode::SERVICE_UNAVAILABLE).await;
+    assert!(error.needs_new_challenge);
+    assert_eq!(app.signer.calls(), 0);
+}
+
+#[tokio::test]
+async fn signing_failure_consumes_the_challenge_but_a_fresh_one_works() {
+    let app = TokenApp::new();
+    let challenge = app.issue(ChallengeType::MigrationAccess).await;
+    app.signer.fail_next_call();
+
+    let response = app.post_token(&request(challenge.challenge_id)).await;
+
+    let error = token_error(response, StatusCode::SERVICE_UNAVAILABLE).await;
+    assert!(error.needs_new_challenge);
+    assert!(!app.is_stored(&challenge).await);
+    assert_eq!(app.signer.calls(), 1);
+
+    let fresh = app.issue(ChallengeType::MigrationAccess).await;
+    app.exchange(&request(fresh.challenge_id)).await;
+    assert_eq!(app.signer.calls(), 2);
+}
+
+#[tokio::test]
+async fn malformed_proof_is_rejected_before_nonce_lookup() {
+    let mut input = request(Uuid::new_v4());
+    input.proof = "invalid base64".into();
+    assert_rejected_before_lookup(input, StatusCode::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn oversized_exchange_is_rejected_before_nonce_lookup() {
+    let mut input = request(Uuid::new_v4());
+    input.proof = "A".repeat(test_config().max_body_bytes.as_u64() as usize);
+    assert_rejected_before_lookup(input, StatusCode::PAYLOAD_TOO_LARGE).await;
+}
+
+async fn assert_rejected_before_lookup(input: OwnershipVerificationRequest, status: StatusCode) {
+    let store = Arc::new(MockNonceStore::empty());
+    let app = TokenApp::with_store(store.clone());
+
+    let error = token_error(app.post_token(&input).await, status).await;
+
+    assert!(!error.needs_new_challenge);
+    assert_eq!(store.peek_calls(), 0);
+    assert_eq!(app.signer.calls(), 0);
+}
+
+#[tokio::test]
+async fn exchange_is_disabled_without_issuer() {
+    let app = create_app(test_config(), mock_deps());
+    assert_eq!(
+        post_empty(app.clone(), "/api/v4/zkp/challenge/migration_access")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json(app, "/token", &request(Uuid::new_v4()))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn web_deployment_does_not_expose_migration_access() {
+    use crate::tests::support::{create_web_app, TestWebChallengeSigner};
+    let key = crate::tests::support::generate_p256_key();
+    let pem = key.public_key_to_pem().unwrap();
+    let app = create_web_app(
+        test_config(),
+        mock_deps(),
+        TestWebChallengeSigner(key),
+        &pem,
+    );
+    assert_eq!(
+        post_empty(app.clone(), "/api/v4/zkp/web-challenge/migration_access")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json(app, "/token", &request(Uuid::new_v4()))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+struct TokenApp {
+    router: Router,
+    store: DynNonceStore,
+    signer: Arc<Signer>,
+}
+
+impl TokenApp {
+    fn new() -> Self {
+        Self::with_deps(mock_deps())
+    }
+
+    fn with_store(store: Arc<MockNonceStore>) -> Self {
+        Self::with_deps(deps_with(store, RootVerdict::Valid, true))
+    }
+
+    fn with_deps(mut deps: AppDeps) -> Self {
+        let signer = Arc::new(Signer::new());
+        deps.access_tokens = Some(Arc::new(signer.issuer()));
+        Self {
+            store: deps.nonce_store.clone(),
+            router: create_app(test_config(), deps),
+            signer,
         }
-        let mut signer = openssl::sign::Signer::new_without_digest(&self.key).unwrap();
-        Ok(signer.sign_oneshot_to_vec(input).unwrap())
+    }
+
+    async fn issue(&self, kind: ChallengeType) -> ChallengeResponse {
+        let path = format!("/api/v4/zkp/challenge/{kind}");
+        let response = post_empty(self.router.clone(), &path).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let challenge: ChallengeResponse = body_json(response).await;
+        assert_eq!(challenge.challenge_type, kind);
+        challenge
+    }
+
+    async fn is_stored(&self, challenge: &ChallengeResponse) -> bool {
+        self.store
+            .peek(&challenge.challenge_id)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    async fn post_token(&self, input: &impl Serialize) -> Response {
+        let response = post_json(self.router.clone(), "/token", input).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        response
+    }
+
+    async fn exchange(&self, input: &impl Serialize) -> TokenResponse {
+        let response = self.post_token(input).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        body_json(response).await
     }
 }
 
-fn token_deps(
-    store: Arc<MockNonceStore>,
-    root: RootVerdict,
-    valid_proof: bool,
-    fail_signing: bool,
-) -> (AppDeps, Arc<Signer>) {
-    let key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[42; 32]).unwrap();
-    let signer = Arc::new(Signer {
-        key: key.clone(),
-        calls: AtomicUsize::new(0),
-        fail: fail_signing,
-    });
-    let keys = json!({"active": {"kid": Uuid::from_u128(42), "public_key": String::from_utf8(key.public_key_to_pem().unwrap()).unwrap()}});
-    let mut deps = deps_with(store, root, valid_proof);
-    deps.access_tokens = Some(Arc::new(
-        AccessTokenIssuer::with_signer("https://issuer.example", &keys.to_string(), signer.clone())
-            .unwrap(),
-    ));
-    (deps, signer)
+async fn token_error(response: Response, status: StatusCode) -> TokenError {
+    assert_eq!(response.status(), status);
+    body_json(response).await
 }
 
 fn nonce_object(challenge_type: ChallengeType) -> NonceObject {
@@ -123,261 +392,104 @@ fn request(id: ChallengeId) -> OwnershipVerificationRequest {
     }
 }
 
-fn decode_payload(token: &str) -> Value {
-    let payload = token.split('.').nth(1).unwrap();
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
+#[derive(Default)]
+struct RecordingVerifier {
+    inputs: OnceLock<ProofInputs>,
 }
 
-#[tokio::test]
-async fn migration_exchange_issues_expected_grant_and_rejects_replay() {
-    let store = Arc::new(MockNonceStore::empty());
-    let (mut deps, signer) = token_deps(store.clone(), RootVerdict::Valid, true, false);
-    let verifier = Arc::new(ExpectedVerifier(OnceLock::new()));
-    deps.ownership_verifier = verifier.clone();
-    let app = create_app(test_config(), deps);
-    let issued = post_empty(app.clone(), "/api/v4/zkp/challenge/migration_access").await;
-    assert_eq!(issued.status(), StatusCode::CREATED);
-    let body: Value = body_json(issued).await;
-    assert_eq!(body["challenge_type"], "migration_access");
-    let id: ChallengeId = serde_json::from_value(body["challenge_id"].clone()).unwrap();
-    let mut input = serde_json::to_value(request(id)).unwrap();
-    input["credential_sub"] = json!(format!("{:064x}", 7));
-    input["aud"] = json!(["other-service"]);
-    input["scope"] = json!("enrollment");
-    let response = post_json(app.clone(), "/token", &input).await;
-    assert_eq!(verifier.0.get().unwrap().to_string(), body["nonce"]);
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    let body: Value = body_json(response).await;
-    assert_eq!(body["token_type"], "Bearer");
-    assert_eq!(body["expires_in"], 300);
-    let token = body["access_token"].as_str().unwrap();
-    let mut parts = token.split('.');
-    let signing_input = format!("{}.{}", parts.next().unwrap(), parts.next().unwrap());
-    let signature = URL_SAFE_NO_PAD.decode(parts.next().unwrap()).unwrap();
-    let public = PKey::public_key_from_pem(&signer.key.public_key_to_pem().unwrap()).unwrap();
-    let mut verifier = openssl::sign::Verifier::new_without_digest(&public).unwrap();
-    assert!(verifier
-        .verify_oneshot(&signature, signing_input.as_bytes())
-        .unwrap());
-    let claims = decode_payload(token);
-    assert_eq!(claims["sub"], FieldElement::from(7u64).to_string());
-    assert_eq!(claims["aud"], json!(["di-migration-api"]));
-    assert_eq!(claims["scope"], "migration");
-    assert_eq!(
-        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
-        300
-    );
-    assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
-    assert!(store.peek(&id).await.unwrap().is_none());
-    let replay = post_json(app, "/token", &request(id)).await;
-    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(replay.headers()[header::CACHE_CONTROL], "no-store");
-    let error: Value = body_json(replay).await;
-    assert_eq!(error["needs_new_challenge"], true);
-    assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
+struct ProofInputs {
+    nonce: FieldElement,
+    subject: CredentialSub,
+    context: FieldElement,
 }
 
-#[tokio::test]
-async fn existing_challenge_types_cannot_issue_tokens() {
-    for challenge_type in [ChallengeType::Enrollment, ChallengeType::TEEDIMigration] {
-        let id = Uuid::new_v4();
-        let store = Arc::new(MockNonceStore::with(id, nonce_object(challenge_type)));
-        let (deps, signer) = token_deps(store.clone(), RootVerdict::Valid, true, false);
-        let response = post_json(create_app(test_config(), deps), "/token", &request(id)).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(store.peek(&id).await.unwrap().is_some());
-        assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
+impl OwnershipProofVerifier for RecordingVerifier {
+    fn verify(
+        &self,
+        _proof: &OwnershipProof,
+        nonce: FieldElement,
+        subject: CredentialSub,
+        context: FieldElement,
+        _artifacts: &dyn ZkArtifactSource,
+    ) -> Result<(), ProofError> {
+        assert!(self
+            .inputs
+            .set(ProofInputs {
+                nonce,
+                subject,
+                context
+            })
+            .is_ok());
+        Ok(())
     }
 }
 
-#[tokio::test]
-async fn invalid_proof_and_gateway_failure_preserve_challenge() {
-    for (root, valid_proof, status) in [
-        (RootVerdict::Valid, false, StatusCode::UNAUTHORIZED),
-        (RootVerdict::Invalid, true, StatusCode::UNAUTHORIZED),
-        (RootVerdict::Error, true, StatusCode::SERVICE_UNAVAILABLE),
-    ] {
-        let id = Uuid::new_v4();
-        let store = Arc::new(MockNonceStore::with(
-            id,
-            nonce_object(ChallengeType::MigrationAccess),
-        ));
-        let (deps, signer) = token_deps(store.clone(), root, valid_proof, false);
-        let response = post_json(create_app(test_config(), deps), "/token", &request(id)).await;
-        assert_eq!(response.status(), status);
-        let error: Value = body_json(response).await;
-        assert_eq!(error["needs_new_challenge"], false);
-        assert!(store.peek(&id).await.unwrap().is_some());
-        assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
+#[derive(Deserialize)]
+struct Claims {
+    sub: String,
+    aud: Vec<String>,
+    scope: String,
+    exp: i64,
+    iat: i64,
+}
+
+struct Signer {
+    key: PKey<Private>,
+    calls: AtomicUsize,
+    fail_next: AtomicBool,
+}
+
+#[async_trait]
+impl WebChallengeSigner for Signer {
+    async fn sign(
+        &self,
+        input: &[u8],
+        _algorithm: WebChallengeAlgorithm,
+    ) -> Result<Vec<u8>, WebChallengeIssueError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(WebChallengeIssueError::Kms {
+                http_status: Some(503),
+            });
+        }
+        let mut signer = openssl::sign::Signer::new_without_digest(&self.key).unwrap();
+        Ok(signer.sign_oneshot_to_vec(input).unwrap())
     }
 }
 
-#[tokio::test]
-async fn signer_failure_consumes_challenge_and_new_challenge_recovers() {
-    let id = Uuid::new_v4();
-    let store = Arc::new(MockNonceStore::with(
-        id,
-        nonce_object(ChallengeType::MigrationAccess),
-    ));
-    let (deps, signer) = token_deps(store.clone(), RootVerdict::Valid, true, true);
-    let response = post_json(create_app(test_config(), deps), "/token", &request(id)).await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let error: Value = body_json(response).await;
-    assert_eq!(error["needs_new_challenge"], true);
-    assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
-    assert!(store.peek(&id).await.unwrap().is_none());
-    let (deps, _) = token_deps(store.clone(), RootVerdict::Valid, true, false);
-    let app = create_app(test_config(), deps);
-    let issued: Value =
-        body_json(post_empty(app.clone(), "/api/v4/zkp/challenge/migration_access").await).await;
-    let new_id: ChallengeId = serde_json::from_value(issued["challenge_id"].clone()).unwrap();
-    assert_eq!(
-        post_json(app, "/token", &request(new_id)).await.status(),
-        StatusCode::OK
-    );
-}
+impl Signer {
+    fn new() -> Self {
+        Self {
+            key: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[42; 32]).unwrap(),
+            calls: AtomicUsize::new(0),
+            fail_next: AtomicBool::new(false),
+        }
+    }
 
-#[tokio::test]
-async fn concurrent_exchange_only_signs_once() {
-    let id = Uuid::new_v4();
-    let store = Arc::new(MockNonceStore::with(
-        id,
-        nonce_object(ChallengeType::MigrationAccess),
-    ));
-    let (deps, signer) = token_deps(store, RootVerdict::Valid, true, false);
-    let app = create_app(test_config(), deps);
-    let req_a = request(id);
-    let req_b = request(id);
-    let (a, b) = futures_util::join!(
-        post_json(app.clone(), "/token", &req_a),
-        post_json(app, "/token", &req_b)
-    );
-    let statuses = [a.status(), b.status()];
-    assert!(statuses.contains(&StatusCode::OK));
-    assert!(statuses.contains(&StatusCode::UNAUTHORIZED));
-    assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
-}
+    fn issuer(self: &Arc<Self>) -> AccessTokenIssuer {
+        let public_key = String::from_utf8(self.key.public_key_to_pem().unwrap()).unwrap();
+        let keys = json!({"active": {"kid": Uuid::from_u128(42), "public_key": public_key}});
+        AccessTokenIssuer::with_signer("https://issuer.example", &keys.to_string(), self.clone())
+            .unwrap()
+    }
 
-#[tokio::test]
-async fn migration_access_is_rejected_by_existing_verify() {
-    let id = Uuid::new_v4();
-    let store = Arc::new(MockNonceStore::with(
-        id,
-        nonce_object(ChallengeType::MigrationAccess),
-    ));
-    let (deps, _) = token_deps(store.clone(), RootVerdict::Valid, true, false);
-    let response = post_json_authed(
-        create_app(test_config(), deps),
-        "/api/v4/verify",
-        &request(id),
-        &valid_bearer(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(store.peek(&id).await.unwrap().is_some());
-}
+    fn fail_next_call(&self) {
+        self.fail_next.store(true, Ordering::SeqCst);
+    }
 
-#[tokio::test]
-async fn redis_failure_does_not_issue_token() {
-    let (deps, signer) = token_deps(
-        Arc::new(MockNonceStore::failing_peek()),
-        RootVerdict::Valid,
-        true,
-        false,
-    );
-    let response = post_json(
-        create_app(test_config(), deps),
-        "/token",
-        &request(Uuid::new_v4()),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let error: Value = body_json(response).await;
-    assert_eq!(error["needs_new_challenge"], false);
-    assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
 
-    let id = Uuid::new_v4();
-    let store = Arc::new(MockNonceStore::with_failing_consume(
-        id,
-        nonce_object(ChallengeType::MigrationAccess),
-    ));
-    let (deps, signer) = token_deps(store, RootVerdict::Valid, true, false);
-    let response = post_json(create_app(test_config(), deps), "/token", &request(id)).await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let error: Value = body_json(response).await;
-    assert_eq!(error["needs_new_challenge"], true);
-    assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
-}
+    fn verified_claims(&self, token: &TokenResponse) -> Claims {
+        let (input, signature) = token.access_token.rsplit_once('.').unwrap();
+        let signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+        let mut verifier = openssl::sign::Verifier::new_without_digest(&self.key).unwrap();
+        assert!(verifier
+            .verify_oneshot(&signature, input.as_bytes())
+            .unwrap());
 
-#[tokio::test]
-async fn exchange_is_disabled_without_issuer() {
-    let store = Arc::new(MockNonceStore::empty());
-    let app = create_app(test_config(), deps_with(store, RootVerdict::Valid, true));
-    assert_eq!(
-        post_empty(app.clone(), "/api/v4/zkp/challenge/migration_access")
-            .await
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        post_json(app, "/token", &request(Uuid::new_v4()))
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-}
-
-#[tokio::test]
-async fn malformed_proof_is_rejected_before_nonce_lookup() {
-    let store = Arc::new(MockNonceStore::empty());
-    let (deps, signer) = token_deps(store.clone(), RootVerdict::Valid, true, false);
-    let mut body = request(Uuid::new_v4());
-    body.proof = "invalid base64".into();
-    let response = post_json(create_app(test_config(), deps), "/token", &body).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let error: Value = body_json(response).await;
-    assert_eq!(error["needs_new_challenge"], false);
-    assert_eq!(store.peek_calls(), 0);
-    assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn web_deployment_does_not_expose_migration_access() {
-    use crate::tests::support::{create_web_app, TestWebChallengeSigner};
-    let key = crate::tests::support::generate_p256_key();
-    let pem = key.public_key_to_pem().unwrap();
-    let app = create_web_app(
-        test_config(),
-        deps_with(Arc::new(MockNonceStore::empty()), RootVerdict::Valid, true),
-        TestWebChallengeSigner(key),
-        &pem,
-    );
-    assert_eq!(
-        post_empty(app.clone(), "/api/v4/zkp/web-challenge/migration_access")
-            .await
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        post_json(app, "/token", &request(Uuid::new_v4()))
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-}
-
-#[tokio::test]
-async fn oversized_exchange_does_not_touch_redis() {
-    let store = Arc::new(MockNonceStore::empty());
-    let (deps, _) = token_deps(store.clone(), RootVerdict::Valid, true, false);
-    let cfg = test_config();
-    let mut body = request(Uuid::new_v4());
-    body.proof = "A".repeat(cfg.max_body_bytes.as_u64() as usize);
-    let response = post_json(create_app(cfg, deps), "/token", &body).await;
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    let error: Value = body_json(response).await;
-    assert_eq!(error["needs_new_challenge"], false);
-    assert_eq!(store.peek_calls(), 0);
+        let (_, payload) = input.split_once('.').unwrap();
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
+    }
 }
