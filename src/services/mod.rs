@@ -1,3 +1,4 @@
+pub mod access_token_issuer;
 pub mod challenge_generator;
 pub mod gateway_service;
 pub mod jwt_auth;

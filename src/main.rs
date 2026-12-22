@@ -17,6 +17,7 @@ use world_id_proof_verification::cfg::config::{self, DeploymentType};
 use world_id_proof_verification::clients::gateway::{
     GatewayClient, GatewayClientConfig, HttpGatewayClient,
 };
+use world_id_proof_verification::services::access_token_issuer::AccessTokenIssuer;
 use world_id_proof_verification::services::gateway_service::GatewayService;
 use world_id_proof_verification::services::jwt_auth::JwtKeyStore;
 use world_id_proof_verification::services::nonce_store::{RedisConfig, RedisNonceStore};
@@ -117,6 +118,23 @@ async fn startup_step<T>(
 }
 
 async fn run(cfg: config::Config) -> Result<()> {
+    let access_tokens = match (&cfg.access_token_issuer, &cfg.access_token_keys) {
+        (Some(origin), Some(keys)) => {
+            eyre::ensure!(
+                cfg.deployment_type == DeploymentType::Native,
+                "access-token signing requires native mode"
+            );
+            Some(Arc::new(
+                startup_step(
+                    "access_token_init",
+                    AccessTokenIssuer::from_config(origin, keys),
+                )
+                .await?,
+            ))
+        }
+        (None, None) => None,
+        _ => eyre::bail!("ACCESS_TOKEN_ISSUER and ACCESS_TOKEN_KEYS must be configured together"),
+    };
     let web_challenge = if cfg.deployment_type == DeploymentType::Web {
         Some(
             startup_step("web_challenge_init", async {
@@ -201,6 +219,7 @@ async fn run(cfg: config::Config) -> Result<()> {
         gateway: Arc::new(GatewayService::new(gateway_client)),
         ownership_verifier,
         jwt_keys,
+        access_tokens,
         web: web_challenge.map(|(challenge_issuer, challenge_verifier)| WebDeps {
             challenge_issuer,
             challenge_verifier,
