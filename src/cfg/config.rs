@@ -67,6 +67,8 @@ fn parse_challenge_origin(value: &str) -> Result<HeaderValue, &'static str> {
 ///     web_challenge_signing_key_public_key: None,
 ///     web_challenge_signing_key_rotation_id: None,
 ///     web_challenge_signing_key_rotation_public_key: None,
+///     access_token_issuer: None,
+///     access_token_keys: None,
 ///     dd_agent_host: "localhost".to_string(),
 ///     dd_agent_port: "8126".to_string(),
 ///     dd_statsd_port: "8125".to_string(),
@@ -113,6 +115,12 @@ pub struct Config {
     pub srv_version: String,
     #[arg(long, env, value_enum, default_value = "native")]
     pub deployment_type: DeploymentType,
+    /// HTTPS origin of the native enrollment access-token issuer.
+    #[arg(long, env, requires = "access_token_keys", value_parser = parse_https_origin)]
+    pub access_token_issuer: Option<String>,
+    /// Active and optional rotation KMS UUID and SPKI PEM pairs as JSON.
+    #[arg(long, env, requires = "access_token_issuer")]
+    pub access_token_keys: Option<String>,
     /// Canonical public HTTPS origin used as the signed web challenge issuer.
     #[arg(long, env, required_if_eq("deployment_type", "web"), value_parser = parse_https_origin)]
     pub web_challenge_issuer: Option<String>,

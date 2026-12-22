@@ -1,3 +1,4 @@
+pub mod test_access_token_api;
 pub mod test_challenge_api;
 pub mod test_generation_api;
 pub mod test_health_api;
