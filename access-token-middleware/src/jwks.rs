@@ -7,6 +7,8 @@ use serde_json::value::RawValue;
 use thiserror::Error;
 use tokio::{sync::Mutex, time::Instant};
 
+use super::AuthError;
+
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
@@ -32,18 +34,26 @@ struct KeySet {
 
 #[derive(Debug, Error)]
 enum FetchError {
-    #[error("JWKS HTTP request timed out")]
-    Timeout,
-    #[error("JWKS HTTP request failed")]
-    Request,
+    #[error("JWKS HTTP transport failed")]
+    Transport(#[from] reqwest::Error),
     #[error("JWKS HTTP response returned {0}")]
     Status(StatusCode),
-    #[error("could not read JWKS response body")]
-    Body,
     #[error("JWKS response exceeded the size limit")]
     Size,
     #[error("JWKS response did not contain a valid set of ML-DSA-65 public keys")]
     InvalidSet,
+}
+
+impl FetchError {
+    fn outcome(&self) -> &'static str {
+        match self {
+            Self::Transport(error) if error.is_timeout() => "timeout",
+            Self::Transport(_) => "transport_error",
+            Self::Status(_) => "http_error",
+            Self::Size => "oversized",
+            Self::InvalidSet => "invalid_set",
+        }
+    }
 }
 
 impl Jwks {
@@ -63,26 +73,41 @@ impl Jwks {
         })
     }
 
-    pub(super) async fn key(&self, kid: &str) -> Result<Option<Arc<MLDSA65PublicKey>>, ()> {
+    pub(super) async fn key(&self, kid: &str) -> Result<Arc<MLDSA65PublicKey>, AuthError> {
         // Hold one lock through refresh so concurrent requests share its result.
         let mut cache = self.cache.lock().await;
         if Instant::now() >= cache.refresh_after {
+            let started = Instant::now();
             cache.keys = None;
             // Throttle new attempts even if the request doing the fetch is cancelled.
-            cache.refresh_after = Instant::now() + FAILURE_COOLDOWN;
-            match self.fetch().await {
+            cache.refresh_after = started + FAILURE_COOLDOWN;
+            let result = self.fetch().await;
+            let elapsed = started.elapsed().as_secs_f64();
+            let (outcome, duration_outcome) = match result {
                 Ok(keys) => {
                     cache.keys = Some(keys);
                     cache.refresh_after = Instant::now() + CACHE_TTL;
+                    ("success", "success")
                 }
                 Err(error) => {
                     cache.refresh_after = Instant::now() + FAILURE_COOLDOWN;
-                    tracing::warn!(%error, "could not refresh access-token signing keys");
+                    let outcome = error.outcome();
+                    tracing::warn!(%error, outcome, "could not refresh access-token signing keys");
+                    (outcome, "failure")
                 }
-            }
+            };
+            metrics::counter!("pvs.access_token.jwks.refresh", "outcome" => outcome).increment(1);
+            metrics::histogram!(
+                "pvs.access_token.jwks.refresh_duration_seconds",
+                "histogram" => "distribution",
+                "outcome" => duration_outcome,
+            )
+            .record(elapsed);
         }
-        let keys = cache.keys.as_ref().ok_or(())?;
-        Ok(keys.get(kid).cloned())
+        let keys = cache.keys.as_ref().ok_or(AuthError::Unavailable)?;
+        keys.get(kid)
+            .cloned()
+            .ok_or(AuthError::Unauthorized("unknown_kid"))
     }
 
     async fn fetch(&self) -> Result<Keys, FetchError> {
@@ -91,26 +116,13 @@ impl Jwks {
             .get(self.url.clone())
             .header(header::CACHE_CONTROL, "no-cache")
             .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    FetchError::Timeout
-                } else {
-                    FetchError::Request
-                }
-            })?;
+            .await?;
         if response.status() != StatusCode::OK {
             return Err(FetchError::Status(response.status()));
         }
 
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| {
-            if error.is_timeout() {
-                FetchError::Timeout
-            } else {
-                FetchError::Body
-            }
-        })? {
+        while let Some(chunk) = response.chunk().await? {
             if chunk.len() > MAX_JWKS_BYTES - body.len() {
                 return Err(FetchError::Size);
             }
