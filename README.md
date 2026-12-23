@@ -71,6 +71,7 @@ Only retry the same proof after a `503` with `needs_new_challenge: false`
 while the challenge remains live. Correct invalid evidence before resubmitting.
 A wrong challenge type, expiry, replay, uncertain redemption or signing failure
 requires a new challenge and proof. Treat missing responses the same way.
+See the [Rust client examples](client/README.md) for retry configuration.
 
 During rollback, block migration challenge and exchange traffic at ingress
 while keeping issuer metadata and JWKS available for outstanding tokens.
